@@ -5,6 +5,8 @@ description: Chrome CDP WebSocket 守护进程；仅在用户明确需要 CDP �
 
 # 使用场景
 
+> Windows 适配与日常用法见 [`WINDOWS-NOTES.md`](WINDOWS-NOTES.md)：本地 IPC 使用带随机 token 的 `127.0.0.1` TCP 端点（`cdp.ipc.json`），不再依赖 `AF_UNIX`。
+
 - 任何 skill 需要通过 Chrome CDP 获取 cookie、操作浏览器页面时，都应该依赖本 skill。
 - 避免每个 skill 各自建立 CDP 连接导致用户频繁授权弹窗。
 
@@ -634,7 +636,7 @@ targets = cdp_call("Target.getTargets")
 # 获取所有打开的 tab
 pages = list_pages()
 
-# 获取用户当前活动的 Chrome tab（macOS only）
+# 获取用户当前活动的 Chrome tab（daemon 实时焦点探测，跨平台）
 page = get_active_page()
 
 # 如需自动启动 daemon
@@ -670,7 +672,7 @@ targets = cdp_call("Target.getTargets", auto_start=True)
 # 列出所有 tab
 ... daemon.py list-pages
 
-# 获取活动 tab（macOS only）
+# 获取活动 tab（daemon 实时焦点探测，跨平台）
 ... daemon.py active-page
 
 # 页面渲染诊断：输出 DOM 文本块、空内容容器候选、canvas/svg 数量、截图像素白屏统计
@@ -688,7 +690,7 @@ targets = cdp_call("Target.getTargets", auto_start=True)
 
 # 文件说明
 
-- `scripts/daemon.py` — 守护进程（CDP 连接管理 + Unix Socket 服务 + CLI）
+- `scripts/daemon.py` — 守护进程（CDP 连接管理 + 本地 IPC 服务 + CLI；POSIX 为 Unix Socket，Windows 为回环 TCP 端点）
 - `scripts/cdp_client.py` — 客户端 SDK（cookie / cdp_call / 高级操作请求封装）
 - `scripts/cdp_actions.py` — 高层动作 SDK（其他 skill 直接 import）
 - `scripts/page_manager.py` — 页面级操作管理器（session 管理 / 元素引用 / JS 注入 / 动作执行）
@@ -697,6 +699,6 @@ targets = cdp_call("Target.getTargets", auto_start=True)
 
 # 运行时文件
 
-- `~/.chrome-cdp-daemon/cdp.sock` — Unix Socket 通信文件
-- `~/.chrome-cdp-daemon/cdp.pid` — daemon PID 文件
-- `~/.chrome-cdp-daemon/cdp.log` — daemon 运行日志
+- `~/.chrome-cdp-daemon/<instance>/cdp.sock`（POSIX）/ `cdp.ipc.json`（Windows）— 本地 IPC 端点
+- `~/.chrome-cdp-daemon/<instance>/cdp.pid` — daemon PID 文件
+- `~/.chrome-cdp-daemon/<instance>/cdp.log` — daemon 运行日志

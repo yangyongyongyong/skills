@@ -19,8 +19,10 @@
 
 from __future__ import annotations
 
+import hmac
 import json
 import os
+import secrets
 import signal
 import socket
 import subprocess
@@ -46,9 +48,46 @@ import websocket
 # 路径（按实例隔离，避免多 Chrome 实例串连）
 # ---------------------------------------------------------------------------
 DAEMON_BASE_DIR = Path.home() / ".chrome-cdp-daemon"
+
+
+def _ipc_endpoint_filename() -> str:
+    """Windows Python 未提供 AF_UNIX；Windows 用回环 TCP 端点文件替代。"""
+    return "cdp.ipc.json" if sys.platform == "win32" else "cdp.sock"
+
+
+def _known_chrome_user_data_dirs() -> dict[str, Path]:
+    """返回当前平台常见 Chrome 通道的 user-data-dir。"""
+    home = Path.home()
+    if sys.platform == "win32":
+        local = Path(os.environ.get("LOCALAPPDATA") or (home / "AppData" / "Local"))
+        return {
+            "stable": local / "Google" / "Chrome" / "User Data",
+            "beta": local / "Google" / "Chrome Beta" / "User Data",
+            "dev": local / "Google" / "Chrome Dev" / "User Data",
+            "canary": local / "Google" / "Chrome SxS" / "User Data",
+            "chromium": local / "Chromium" / "User Data",
+        }
+    if sys.platform == "darwin":
+        support = home / "Library" / "Application Support"
+        return {
+            "stable": support / "Google" / "Chrome",
+            "beta": support / "Google" / "Chrome Beta",
+            "dev": support / "Google" / "Chrome Dev",
+            "canary": support / "Google" / "Chrome Canary",
+            "chromium": support / "Chromium",
+        }
+    config = Path(os.environ.get("XDG_CONFIG_HOME") or (home / ".config"))
+    return {
+        "stable": config / "google-chrome",
+        "beta": config / "google-chrome-beta",
+        "dev": config / "google-chrome-unstable",
+        "chromium": config / "chromium",
+    }
+
+
 CURRENT_INSTANCE_ID = ""
 DAEMON_DIR = DAEMON_BASE_DIR / "default"
-SOCKET_PATH = str(DAEMON_DIR / "cdp.sock")
+SOCKET_PATH = str(DAEMON_DIR / _ipc_endpoint_filename())
 PID_FILE = str(DAEMON_DIR / "cdp.pid")
 LOG_FILE = str(DAEMON_DIR / "cdp.log")
 SNAPSHOT_BASELINE_DIR = DAEMON_DIR / "snapshot-baselines"
@@ -57,13 +96,7 @@ AUTOMATION_GROUP_NAME = "CDP自动化"
 # ---------------------------------------------------------------------------
 # CDP 连接参数
 # ---------------------------------------------------------------------------
-CHROME_USER_DATA_DIRS: dict[str, Path] = {
-    "stable": Path.home() / "Library/Application Support/Google/Chrome",
-    "beta": Path.home() / "Library/Application Support/Google/Chrome Beta",
-    "dev": Path.home() / "Library/Application Support/Google/Chrome Dev",
-    "canary": Path.home() / "Library/Application Support/Google/Chrome Canary",
-    "chromium": Path.home() / "Library/Application Support/Chromium",
-}
+CHROME_USER_DATA_DIRS = _known_chrome_user_data_dirs()
 AUTO_HOSTS = ("127.0.0.1", "[::1]", "localhost")
 HEARTBEAT_INTERVAL = 30
 MAX_RECV_SIZE = 1024 * 1024  # 1MB max response
@@ -93,6 +126,7 @@ _AUTH_WATCHER_LOCK = threading.Lock()
 _AUTH_WATCHER_PROC: subprocess.Popen | None = None
 _CONFIG_CACHE: dict[str, Any] | None = None
 _CONFIG_PATHS: tuple[Path, ...] = ()
+_IPC_TOKEN = ""
 
 
 class CdpInstanceSelectionError(RuntimeError):
@@ -123,7 +157,7 @@ def _compute_daemon_paths(instance_id: str) -> dict[str, Any]:
     runtime_dir = DAEMON_BASE_DIR / _default_instance_dir_name(instance_id)
     return {
         "dir": runtime_dir,
-        "socket": str(runtime_dir / "cdp.sock"),
+        "socket": str(runtime_dir / _ipc_endpoint_filename()),
         "pid": str(runtime_dir / "cdp.pid"),
         "log": str(runtime_dir / "cdp.log"),
         "snapshot_baselines": runtime_dir / "snapshot-baselines",
@@ -158,6 +192,100 @@ def _configure_runtime_instance(instance_id: str) -> None:
 _configure_runtime_instance(os.environ.get("CHROME_CDP_INSTANCE", ""))
 
 
+def _powershell_executable() -> str:
+    """返回系统自带 Windows PowerShell；找不到时回退 PATH。"""
+    root = Path(os.environ.get("SystemRoot") or r"C:\Windows")
+    candidate = root / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    return str(candidate) if candidate.is_file() else "powershell.exe"
+
+
+def _list_process_commands() -> list[tuple[int, str]]:
+    """跨平台列出 (pid, command line)，用于发现 Chrome CDP 和清理孤儿 daemon。"""
+    if sys.platform != "win32":
+        try:
+            out = subprocess.check_output(["ps", "-axo", "pid=,command="], text=True)
+        except Exception:
+            return []
+        rows: list[tuple[int, str]] = []
+        for raw_line in out.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            pid_text, _, command = line.partition(" ")
+            try:
+                rows.append((int(pid_text), command.strip()))
+            except ValueError:
+                continue
+        return rows
+
+    script = (
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+        "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine } | "
+        "Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress"
+    )
+    try:
+        proc = subprocess.run(
+            [_powershell_executable(), "-NoProfile", "-NonInteractive", "-Command", script],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=20,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except Exception:
+        return []
+    raw = (proc.stdout or b"").decode("utf-8-sig", errors="replace").strip()
+    if not raw:
+        return []
+    try:
+        data = json.loads(raw)
+    except Exception:
+        return []
+    if isinstance(data, dict):
+        data = [data]
+    if not isinstance(data, list):
+        return []
+    rows = []
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        try:
+            pid = int(item.get("ProcessId") or 0)
+        except (TypeError, ValueError):
+            continue
+        command = str(item.get("CommandLine") or "").strip()
+        if pid > 0 and command:
+            rows.append((pid, command))
+    return rows
+
+
+def _split_process_command(command: str) -> list[str]:
+    """按平台规则拆分进程命令行，避免 Windows 路径中的反斜杠被 shlex 吞掉。"""
+    if sys.platform != "win32":
+        return shlex.split(command)
+    import ctypes
+    from ctypes import wintypes
+
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    shell32.CommandLineToArgvW.argtypes = [
+        wintypes.LPCWSTR,
+        ctypes.POINTER(ctypes.c_int),
+    ]
+    shell32.CommandLineToArgvW.restype = ctypes.POINTER(wintypes.LPWSTR)
+    kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
+    kernel32.LocalFree.restype = wintypes.HLOCAL
+    argc = ctypes.c_int(0)
+    argv = shell32.CommandLineToArgvW(command, ctypes.byref(argc))
+    if not argv:
+        raise OSError(ctypes.get_last_error(), "CommandLineToArgvW failed")
+    try:
+        return [argv[i] for i in range(argc.value)]
+    finally:
+        kernel32.LocalFree(argv)
+
+
 def _rotate_logs_locked() -> None:
     try:
         if not os.path.exists(LOG_FILE):
@@ -184,7 +312,7 @@ def _log(msg: str, level: str = "INFO") -> None:
         DAEMON_DIR.mkdir(parents=True, exist_ok=True)
         with _LOG_LOCK:
             _rotate_logs_locked()
-            with open(LOG_FILE, "a") as f:
+            with open(LOG_FILE, "a", encoding="utf-8", errors="replace") as f:
                 f.write(line)
     except Exception:
         pass
@@ -383,12 +511,48 @@ return "not_found"
 def _start_auth_prompt_autoclicker() -> subprocess.Popen | None:
     """启动短生命周期 AppleScript watcher，自动点击 Chrome 远程调试授权 sheet。"""
     global _AUTH_WATCHER_PROC
-    if not AUTH_AUTO_CLICK_ENABLED or sys.platform != "darwin":
+    if not AUTH_AUTO_CLICK_ENABLED or sys.platform not in ("darwin", "win32"):
         return None
     with _AUTH_WATCHER_LOCK:
         if _AUTH_WATCHER_PROC and _AUTH_WATCHER_PROC.poll() is None:
             _log("Chrome remote-debugging auth auto-click watcher already running")
             return _AUTH_WATCHER_PROC
+    if sys.platform == "win32":
+        helper = Path(__file__).resolve().with_name("win_auth_autoclick.ps1")
+        if not helper.exists():
+            _log("Windows auth auto-click helper missing: %s" % helper, level="WARN")
+            return None
+        try:
+            DAEMON_DIR.mkdir(parents=True, exist_ok=True)
+            log = open(LOG_FILE, "a")
+            proc = subprocess.Popen(
+                ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(helper), str(int(AUTH_AUTO_CLICK_TIMEOUT))],
+                stdin=subprocess.DEVNULL,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                close_fds=True,
+            )
+            log.close()
+        except Exception as exc:
+            _log("failed to start auth auto-click watcher: %s" % exc, level="WARN")
+            return None
+        def _kill_later_win() -> None:
+            global _AUTH_WATCHER_PROC
+            time.sleep(AUTH_AUTO_CLICK_TIMEOUT + 3)
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+            with _AUTH_WATCHER_LOCK:
+                if _AUTH_WATCHER_PROC is proc:
+                    _AUTH_WATCHER_PROC = None
+        with _AUTH_WATCHER_LOCK:
+            _AUTH_WATCHER_PROC = proc
+        threading.Thread(target=_kill_later_win, daemon=True).start()
+        _log("started Chrome remote-debugging auth auto-click watcher (Windows UIAutomation)")
+        return proc
     script = _auth_prompt_applescript(AUTH_AUTO_CLICK_TIMEOUT)
     try:
         DAEMON_DIR.mkdir(parents=True, exist_ok=True)
@@ -426,6 +590,26 @@ def _start_auth_prompt_autoclicker() -> subprocess.Popen | None:
 
 def _run_auth_prompt_autoclick_test(timeout: float | None = None) -> str:
     """同步执行一次授权 sheet 自动点击测试，供 CLI 排查使用。"""
+    if sys.platform == "win32":
+        helper = Path(__file__).resolve().with_name("win_auth_autoclick.ps1")
+        if not helper.exists():
+            return "error: Windows auth auto-click helper missing"
+        try:
+            proc = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(helper), str(int(timeout or AUTH_AUTO_CLICK_TIMEOUT))],
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                timeout=(timeout or AUTH_AUTO_CLICK_TIMEOUT) + 5,
+                check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except subprocess.TimeoutExpired:
+            return "timeout: Windows auth auto-click watcher did not finish"
+        output = (proc.stdout or "").strip()
+        if proc.returncode != 0:
+            return f"error: {output}"
+        return output or "not_found"
     if sys.platform != "darwin":
         return "unsupported: only macOS supports AppleScript auto-click"
     script = _auth_prompt_applescript(timeout or AUTH_AUTO_CLICK_TIMEOUT)
@@ -715,23 +899,14 @@ def discover_cdp_instances() -> list[dict[str, Any]]:
             product=str(version_data.get("Browser", "") or ""),
         )
 
-    try:
-        output = subprocess.check_output(["ps", "-axo", "pid=,command="], text=True)
-    except Exception:
-        output = ""
-    for raw_line in output.splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        pid_text, _, command = line.partition(" ")
-        try:
-            pid = int(pid_text)
-        except ValueError:
-            continue
+    for pid, command in _list_process_commands():
         if "--remote-debugging-port" not in command:
             continue
+        # Chromium 的 renderer/GPU 子进程也会带上该开关；只扫描浏览器主进程。
+        if "--type=" in command:
+            continue
         try:
-            argv = shlex.split(command)
+            argv = _split_process_command(command)
         except Exception:
             continue
         port = 0
@@ -1246,7 +1421,7 @@ class CdpConnection:
                 "ws_url": self._ws_url,
                 "cdp_mode": self._cdp_mode,
                 "connection_session_id": self._connection_session_id,
-                "auth_autoclick_enabled": AUTH_AUTO_CLICK_ENABLED and sys.platform == "darwin",
+                "auth_autoclick_enabled": AUTH_AUTO_CLICK_ENABLED and sys.platform in ("darwin", "win32"),
                 "uptime_sec": int(max(0, now - self._started_at)),
                 "connected_since": int(self._connected_at) if self._connected_at else 0,
                 "last_ok_at": int(self._last_ok_at) if self._last_ok_at else 0,
@@ -1328,7 +1503,16 @@ def handle_client(
         if not line:
             return
 
-        req = json.loads(line.decode())
+        req = json.loads(line.decode("utf-8"))
+        if sys.platform == "win32":
+            token = str(req.pop("_ipc_token", "") or "")
+            if not _IPC_TOKEN or not hmac.compare_digest(token, _IPC_TOKEN):
+                try:
+                    conn.sendall(
+                        json.dumps({"ok": False, "error": "unauthorized local IPC token"}).encode("utf-8") + b"\n"
+                    )
+                finally:
+                    return
         action = req.get("action", "")
         resp: dict[str, Any] = {}
 
@@ -1549,12 +1733,35 @@ def _cleanup() -> None:
 
 def _read_pid() -> int | None:
     try:
-        return int(Path(PID_FILE).read_text().strip())
+        return int(Path(PID_FILE).read_text(encoding="utf-8").strip())
     except Exception:
         return None
 
 
 def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        handle = kernel32.OpenProcess(0x1000, False, int(pid))
+        if not handle:
+            return False
+        try:
+            exit_code = wintypes.DWORD(0)
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return False
+            return exit_code.value == 259  # STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
     try:
         os.kill(pid, 0)
         return True
@@ -1564,22 +1771,10 @@ def _is_pid_alive(pid: int) -> bool:
 
 def _find_daemon_pids(instance_id: str = "") -> list[int]:
     """查找指定实例遗留的 daemon 进程；instance_id 为空时返回全部。"""
-    try:
-        out = subprocess.check_output(["ps", "-axo", "pid=,command="], text=True)
-    except Exception:
-        return []
     current = os.getpid()
     wanted = str(instance_id or "").strip()
     pids: list[int] = []
-    for line in out.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        pid_s, _, command = line.partition(" ")
-        try:
-            pid = int(pid_s)
-        except ValueError:
-            continue
+    for pid, command in _list_process_commands():
         if pid == current:
             continue
         if "chrome-cdp-ws-daemon" in command and "daemon.py" in command and "__run_daemon__" in command:
@@ -1639,7 +1834,7 @@ def run_daemon() -> None:
     DAEMON_DIR.mkdir(parents=True, exist_ok=True)
     _cleanup()
 
-    with open(PID_FILE, "w") as f:
+    with open(PID_FILE, "w", encoding="utf-8") as f:
         f.write(str(os.getpid()))
 
     _log(f"daemon started, pid={os.getpid()}, instance={CURRENT_INSTANCE_ID or 'default'}")
@@ -1665,14 +1860,23 @@ def run_daemon() -> None:
     signal.signal(signal.SIGTERM, _shutdown)
     signal.signal(signal.SIGINT, _shutdown)
 
-    # Unix Socket 监听
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    sock.bind(SOCKET_PATH)
-    os.chmod(SOCKET_PATH, 0o600)
-    sock.listen(16)  # 支持多 skill 并发排队
-    sock.settimeout(1.0)
-
-    _log(f"listening on {SOCKET_PATH}")
+    # 本地 IPC：POSIX 用 Unix Socket；Windows 用回环 TCP + 随机 token（Windows Python 无 AF_UNIX）。
+    global _IPC_TOKEN
+    if sys.platform == "win32":
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", 0))
+        sock.listen(16)
+        sock.settimeout(1.0)
+        _IPC_TOKEN = secrets.token_hex(32)
+        _write_windows_ipc_endpoint(int(sock.getsockname()[1]), _IPC_TOKEN)
+        _log(f"listening on {SOCKET_PATH} (tcp 127.0.0.1:{sock.getsockname()[1]})")
+    else:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.bind(SOCKET_PATH)
+        os.chmod(SOCKET_PATH, 0o600)
+        sock.listen(16)  # 支持多 skill 并发排队
+        sock.settimeout(1.0)
+        _log(f"listening on {SOCKET_PATH}")
 
     while True:
         try:
@@ -1687,11 +1891,31 @@ def run_daemon() -> None:
             time.sleep(1)
 
 
+def _background_python_executable() -> str:
+    """Windows 后台 daemon 优先使用 pythonw.exe，避免弹出控制台窗口。"""
+    if sys.platform == "win32":
+        candidate = Path(sys.executable).with_name("pythonw.exe")
+        if candidate.is_file():
+            return str(candidate)
+    return sys.executable
+
+
+def _background_popen_kwargs() -> dict[str, Any]:
+    if sys.platform == "win32":
+        return {
+            "creationflags": (
+                getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            )
+        }
+    return {"start_new_session": True}
+
+
 def daemonize() -> None:
     """启动后台守护进程并尽快返回。"""
     DAEMON_DIR.mkdir(parents=True, exist_ok=True)
-    log = open(LOG_FILE, "a")
-    cmd = [sys.executable, str(Path(__file__).resolve()), "__run_daemon__"]
+    log = open(LOG_FILE, "a", encoding="utf-8", errors="replace")
+    cmd = [_background_python_executable(), str(Path(__file__).resolve()), "__run_daemon__"]
     if CURRENT_INSTANCE_ID:
         cmd.extend(["--instance", CURRENT_INSTANCE_ID])
     try:
@@ -1700,8 +1924,8 @@ def daemonize() -> None:
             stdin=subprocess.DEVNULL,
             stdout=log,
             stderr=subprocess.STDOUT,
-            start_new_session=True,
             close_fds=True,
+            **_background_popen_kwargs(),
         )
     finally:
         log.close()
@@ -5143,9 +5367,6 @@ def main() -> int:
         return 0
 
     elif cmd == "active-page":
-        if sys.platform != "darwin":
-            print("active-page is only supported on macOS", file=sys.stderr)
-            return 1
         if not _daemon_is_running():
             print("CDP daemon not running", file=sys.stderr)
             return 1
@@ -7036,13 +7257,48 @@ def main() -> int:
 # ---------------------------------------------------------------------------
 # 内部通信
 # ---------------------------------------------------------------------------
+def _write_windows_ipc_endpoint(port: int, token: str) -> None:
+    """原子写入 Windows 本地 IPC 端点（仅当前用户目录可读）。"""
+    DAEMON_DIR.mkdir(parents=True, exist_ok=True)
+    endpoint = Path(SOCKET_PATH)
+    tmp = endpoint.with_name(f"{endpoint.name}.{os.getpid()}.tmp")
+    tmp.write_text(
+        json.dumps({
+            "transport": "tcp",
+            "host": "127.0.0.1",
+            "port": int(port),
+            "token": token,
+            "pid": os.getpid(),
+        }),
+        encoding="utf-8",
+    )
+    os.replace(tmp, endpoint)
+
+
+def _load_windows_ipc_endpoint() -> dict[str, Any]:
+    data = json.loads(Path(SOCKET_PATH).read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or data.get("transport") != "tcp":
+        raise RuntimeError("invalid Windows IPC endpoint file")
+    if not data.get("port") or not data.get("token"):
+        raise RuntimeError("incomplete Windows IPC endpoint file")
+    return data
+
+
 def _send(req: dict, timeout: float = 10) -> dict:
-    """通过 Unix Socket 发送单次请求并返回 JSON 响应。"""
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    sock.settimeout(timeout)
-    sock.connect(SOCKET_PATH)
+    """通过本地 IPC 发送单次请求并返回 JSON 响应。"""
+    payload: dict[str, Any] = req
+    if sys.platform == "win32":
+        endpoint = _load_windows_ipc_endpoint()
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        sock.connect((str(endpoint.get("host") or "127.0.0.1"), int(endpoint["port"])))
+        payload = {**req, "_ipc_token": str(endpoint.get("token") or "")}
+    else:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        sock.connect(SOCKET_PATH)
     try:
-        sock.sendall(json.dumps(req).encode() + b"\n")
+        sock.sendall(json.dumps(payload, ensure_ascii=False).encode("utf-8") + b"\n")
         data = b""
         while len(data) < MAX_RECV_SIZE:
             chunk = sock.recv(65536)
@@ -7051,7 +7307,7 @@ def _send(req: dict, timeout: float = 10) -> dict:
             data += chunk
             if b"\n" in data:
                 break
-        line = data.split(b"\n", 1)[0].decode().strip()
+        line = data.split(b"\n", 1)[0].decode("utf-8").strip()
         if not line:
             raise RuntimeError("daemon returned empty response")
         return json.loads(line)
@@ -7092,8 +7348,9 @@ def _daemon_is_running() -> bool:
         # daemon 可能正在处理长请求，ping 暂时排队；若 pid/socket 存在则视为运行中
         return sock_exists and pid_alive
     except Exception:
-        if not pid_alive:
-            _cleanup()
+        if not pid_alive or not sock_exists:
+            if not pid_alive:
+                _cleanup()
             return False
         return True
 

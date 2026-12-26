@@ -94,24 +94,19 @@ def list_pages(auto_start: bool = False, instance: str = "") -> list[dict]:
 
 
 # ---------------------------------------------------------------------------
-# Phase 1: 活动页面（macOS only）
+# Phase 1: 活动页面（daemon 实时焦点探测，跨平台）
 # ---------------------------------------------------------------------------
 
 def get_active_page(auto_start: bool = False, instance: str = "") -> dict | None:
-    """获取用户当前活动的 Chrome tab（macOS only）。
+    """获取用户当前活动的 Chrome tab（daemon 实时焦点探测）。
 
     流程：
-      1. AppleScript 拿 frontmost Chrome 窗口 active tab 的 url + title
-      2. 在 daemon pages 缓存中精确匹配 targetId
-      3. 返回完整 page dict；如果 daemon 未连接则只含 url/title
+      1. 通过 daemon 对页面执行轻量焦点/可见性探测
+      2. 唯一命中时返回完整 page dict
 
     :param auto_start: daemon 未运行时是否自动启动
     :return: {"targetId": ..., "url": ..., "title": ..., "type": "page"} 或 None
-    :raises RuntimeError: macOS 以外平台调用
     """
-    if sys.platform != "darwin":
-        raise RuntimeError("get_active_page() is only supported on macOS")
-
     resolved_instance = ensure_daemon(auto_start=auto_start, instance=instance)
     resp = _send_to_daemon({"action": "active_page"}, timeout=25, instance=resolved_instance)
     if not resp.get("ok"):

@@ -58,7 +58,7 @@ def _instance_paths(instance: str = "") -> dict[str, str]:
     runtime_dir = DAEMON_BASE_DIR / _sanitize_instance_segment(instance or "default")
     return {
         "dir": str(runtime_dir),
-        "socket": str(runtime_dir / "cdp.sock"),
+        "socket": str(runtime_dir / ("cdp.ipc.json" if sys.platform == "win32" else "cdp.sock")),
         "pid": str(runtime_dir / "cdp.pid"),
         "log": str(runtime_dir / "cdp.log"),
     }
@@ -67,14 +67,19 @@ def _instance_paths(instance: str = "") -> dict[str, str]:
 def _discover_instances() -> list[dict[str, Any]]:
     """复用 daemon.py 的实例发现逻辑，避免 SDK 自己猜实例。"""
     try:
+        run_kwargs: dict[str, Any] = {
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+            "timeout": 15,
+            "check": False,
+        }
+        if sys.platform == "win32":
+            run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         proc = subprocess.run(
             [_PYTHON, _DAEMON_SCRIPT, "instance", "list", "--json"],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=15,
-            check=False,
+            **run_kwargs,
         )
     except Exception as exc:
         raise RuntimeError(f"调用 daemon.py instance list 失败: {exc}") from exc
@@ -92,6 +97,11 @@ def _discover_instances() -> list[dict[str, Any]]:
 def _resolve_instance(instance: str = "") -> str:
     """解析 SDK 本次操作应使用的实例 ID。"""
     chosen = str(instance or os.environ.get("CHROME_CDP_INSTANCE", "") or "").strip()
+    if chosen:
+        # 显式实例已有运行文件时走快路径，避免每次 SDK 调用都拉起发现子进程。
+        paths = _instance_paths(chosen)
+        if Path(paths["socket"]).exists() or Path(paths["pid"]).exists():
+            return chosen
     instances = _discover_instances()
     if chosen:
         direct = [item for item in instances if item.get("instance_id") == chosen]
@@ -134,11 +144,21 @@ def _send_to_daemon(req: dict, timeout: float = 15, instance: str = "") -> dict:
     """向 daemon 发送一个请求并返回响应。"""
     resolved_instance = _resolve_instance(instance)
     paths = _instance_paths(resolved_instance)
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    sock.settimeout(timeout)
-    sock.connect(paths["socket"])
+    payload: dict[str, Any] = req
+    if sys.platform == "win32":
+        endpoint = json.loads(Path(paths["socket"]).read_text(encoding="utf-8"))
+        if not isinstance(endpoint, dict) or endpoint.get("transport") != "tcp":
+            raise RuntimeError("invalid Windows IPC endpoint file")
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        sock.connect((str(endpoint.get("host") or "127.0.0.1"), int(endpoint["port"])))
+        payload = {**req, "_ipc_token": str(endpoint.get("token") or "")}
+    else:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        sock.connect(paths["socket"])
     try:
-        sock.sendall(json.dumps(req).encode() + b"\n")
+        sock.sendall(json.dumps(payload, ensure_ascii=False).encode("utf-8") + b"\n")
         data = b""
         while len(data) < 1024 * 1024:
             chunk = sock.recv(65536)
@@ -147,7 +167,7 @@ def _send_to_daemon(req: dict, timeout: float = 15, instance: str = "") -> dict:
             data += chunk
             if b"\n" in data:
                 break
-        return json.loads(data.split(b"\n", 1)[0].decode())
+        return json.loads(data.split(b"\n", 1)[0].decode("utf-8"))
     finally:
         sock.close()
 
@@ -190,14 +210,28 @@ def _start_daemon(instance: str = "") -> None:
     env["CHROME_CDP_INSTANCE"] = resolved_instance
 
     # 用 Popen 后台启动，不等待退出
-    subprocess.Popen(
-        [_PYTHON, _DAEMON_SCRIPT, "start", "--instance", resolved_instance],
-        stdout=open(paths["log"], "a"),
-        stderr=subprocess.STDOUT,
-        stdin=subprocess.DEVNULL,
-        start_new_session=True,
-        env=env,
-    )
+    log = open(paths["log"], "a", encoding="utf-8", errors="replace")
+    popen_kwargs: dict[str, Any] = {
+        "stdout": log,
+        "stderr": subprocess.STDOUT,
+        "stdin": subprocess.DEVNULL,
+        "env": env,
+        "close_fds": True,
+    }
+    if sys.platform == "win32":
+        popen_kwargs["creationflags"] = (
+            getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        )
+    else:
+        popen_kwargs["start_new_session"] = True
+    try:
+        subprocess.Popen(
+            [_PYTHON, _DAEMON_SCRIPT, "start", "--instance", resolved_instance],
+            **popen_kwargs,
+        )
+    finally:
+        log.close()
 
     # 等待就绪
     for _ in range(30):  # 最多等 15 秒
