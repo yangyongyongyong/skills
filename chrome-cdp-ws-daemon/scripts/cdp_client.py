@@ -7,6 +7,10 @@
     cookies = get_cookies("https://bdp-cn.tuya-inc.com:7799")
     # cookies = {"_csrf": "xxx", "OPS_USER_TOKEN": "yyy", ...}
 
+    # 可选登录态探测：失败时静默返回空 dict，不启动 daemon
+    from cdp_client import try_get_cookies
+    cookies = try_get_cookies("https://example.com")
+
     # 方式2：执行任意 CDP 命令
     from cdp_client import cdp_call
     result = cdp_call("Target.getTargets")
@@ -22,14 +26,19 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import socket
+import ssl
 import subprocess
 import sys
+import tempfile
+import threading
 import time
+import urllib.parse
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 # ---------------------------------------------------------------------------
 # 路径（与 daemon.py 保持一致）
@@ -41,6 +50,18 @@ _DAEMON_SCRIPT = str(Path(__file__).resolve().parent / "daemon.py")
 
 # Python 解释器
 _PYTHON = os.environ.get("CDP_DAEMON_PYTHON", "") or sys.executable or "python3"
+
+# 短时 Cookie 缓存（内存 + 0600 本地受限文件，默认 60 秒）
+_DEFAULT_COOKIE_CACHE_TTL = 60.0
+_MEM_COOKIE_CACHE: dict[tuple[str, str], dict[str, Any]] = {}
+_MEM_COOKIE_CACHE_LOCK = threading.Lock()
+_NON_INSTANCE_DIRS = frozenset({
+    "cache",
+    "cookie-cache",
+    "capture-flows",
+    "capture-guides",
+    "snapshot-baselines",
+})
 
 
 def _sanitize_instance_segment(value: str) -> str:
@@ -62,6 +83,96 @@ def _instance_paths(instance: str = "") -> dict[str, str]:
         "pid": str(runtime_dir / "cdp.pid"),
         "log": str(runtime_dir / "cdp.log"),
     }
+
+
+def _runtime_instance_ids() -> list[str]:
+    """只从 runtime 目录枚举已有 daemon 实例，不探测 Chrome、不连接浏览器。"""
+    if not DAEMON_BASE_DIR.is_dir():
+        return []
+    ids: list[str] = []
+    try:
+        children = sorted(DAEMON_BASE_DIR.iterdir(), key=lambda item: item.name)
+    except OSError:
+        return []
+    for item in children:
+        if not item.is_dir() or item.name in _NON_INSTANCE_DIRS:
+            continue
+        if (item / ("cdp.ipc.json" if sys.platform == "win32" else "cdp.sock")).exists() or (item / "cdp.sock").exists() or (item / "cdp.pid").exists():
+            ids.append(item.name)
+    return ids
+
+
+def _read_pid_file(pid_path: str) -> int | None:
+    """安全读取 PID 文件中的整数进程号。"""
+    try:
+        raw = Path(pid_path).read_text(encoding="utf-8").strip()
+        return int(raw) if raw else None
+    except Exception:
+        return None
+
+
+def _is_pid_alive(pid: int | None) -> bool:
+    """检查指定进程号是否仍然存活。"""
+    if not pid or pid <= 0:
+        return False
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        handle = kernel32.OpenProcess(0x1000, False, int(pid))
+        if not handle:
+            return False
+        try:
+            exit_code = wintypes.DWORD(0)
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return False
+            return exit_code.value == 259  # STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except Exception:
+        return False
+
+
+def _send_to_socket_path(socket_path: str, req: dict, timeout: float = 15) -> dict:
+    """直接向指定本地 IPC 端点发送请求；不做实例发现（POSIX 为 Unix Socket，Windows 为回环 TCP）。"""
+    payload: dict[str, Any] = req
+    if sys.platform == "win32":
+        endpoint = json.loads(Path(socket_path).read_text(encoding="utf-8"))
+        if not isinstance(endpoint, dict) or endpoint.get("transport") != "tcp":
+            raise RuntimeError("invalid Windows IPC endpoint file")
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        sock.connect((str(endpoint.get("host") or "127.0.0.1"), int(endpoint["port"])))
+        payload = {**req, "_ipc_token": str(endpoint.get("token") or "")}
+    else:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        sock.connect(socket_path)
+    try:
+        sock.sendall(json.dumps(payload, ensure_ascii=False).encode("utf-8") + b"\n")
+        data = b""
+        while len(data) < 1024 * 1024:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+            if b"\n" in data:
+                break
+        return json.loads(data.split(b"\n", 1)[0].decode("utf-8"))
+    finally:
+        sock.close()
 
 
 def _discover_instances() -> list[dict[str, Any]]:
@@ -94,14 +205,53 @@ def _discover_instances() -> list[dict[str, Any]]:
     return [item for item in instances if isinstance(item, dict)]
 
 
+def _find_single_live_runtime_instance() -> str | None:
+    """无显式实例时优先检查唯一在线 runtime socket（按真实 socket 与 instance_id 去重），避免每次拉起子进程。"""
+    live_by_key: dict[str, str] = {}
+    for runtime_id in _runtime_instance_ids():
+        paths = _instance_paths(runtime_id)
+        sock_path = Path(paths["socket"])
+        if not sock_path.exists():
+            continue
+        real_sock = str(sock_path.resolve())
+        try:
+            resp = _send_to_socket_path(paths["socket"], {"action": "ping"}, timeout=1.5)
+            if resp.get("ok"):
+                inst_id = str(resp.get("instance_id") or runtime_id)
+                dedup_key = f"inst:{inst_id}" if resp.get("instance_id") else f"sock:{real_sock}"
+                live_by_key.setdefault(dedup_key, inst_id)
+        except TimeoutError:
+            pid = _read_pid_file(paths["pid"])
+            if _is_pid_alive(pid):
+                dedup_key = f"pid:{pid}" if pid else f"sock:{real_sock}"
+                live_by_key.setdefault(dedup_key, runtime_id)
+        except Exception:
+            continue
+    if len(live_by_key) == 1:
+        return next(iter(live_by_key.values()))
+    return None
+
+
 def _resolve_instance(instance: str = "") -> str:
     """解析 SDK 本次操作应使用的实例 ID。"""
     chosen = str(instance or os.environ.get("CHROME_CDP_INSTANCE", "") or "").strip()
-    if chosen:
-        # 显式实例已有运行文件时走快路径，避免每次 SDK 调用都拉起发现子进程。
+    if not chosen:
+        live_single = _find_single_live_runtime_instance()
+        if live_single:
+            return live_single
+    else:
         paths = _instance_paths(chosen)
-        if Path(paths["socket"]).exists() or Path(paths["pid"]).exists():
-            return chosen
+        if Path(paths["socket"]).exists():
+            try:
+                resp = _send_to_socket_path(paths["socket"], {"action": "ping"}, timeout=1.5)
+                if resp.get("ok"):
+                    return str(resp.get("instance_id") or chosen)
+            except TimeoutError:
+                if _is_pid_alive(_read_pid_file(paths["pid"])):
+                    return chosen
+            except Exception:
+                pass
+
     instances = _discover_instances()
     if chosen:
         direct = [item for item in instances if item.get("instance_id") == chosen]
@@ -144,49 +294,42 @@ def _send_to_daemon(req: dict, timeout: float = 15, instance: str = "") -> dict:
     """向 daemon 发送一个请求并返回响应。"""
     resolved_instance = _resolve_instance(instance)
     paths = _instance_paths(resolved_instance)
-    payload: dict[str, Any] = req
-    if sys.platform == "win32":
-        endpoint = json.loads(Path(paths["socket"]).read_text(encoding="utf-8"))
-        if not isinstance(endpoint, dict) or endpoint.get("transport") != "tcp":
-            raise RuntimeError("invalid Windows IPC endpoint file")
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.settimeout(timeout)
-        sock.connect((str(endpoint.get("host") or "127.0.0.1"), int(endpoint["port"])))
-        payload = {**req, "_ipc_token": str(endpoint.get("token") or "")}
-    else:
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        sock.settimeout(timeout)
-        sock.connect(paths["socket"])
-    try:
-        sock.sendall(json.dumps(payload, ensure_ascii=False).encode("utf-8") + b"\n")
-        data = b""
-        while len(data) < 1024 * 1024:
-            chunk = sock.recv(65536)
-            if not chunk:
-                break
-            data += chunk
-            if b"\n" in data:
-                break
-        return json.loads(data.split(b"\n", 1)[0].decode("utf-8"))
-    finally:
-        sock.close()
+    return _send_to_socket_path(paths["socket"], req, timeout=timeout)
+
+
+def _dispatch_to_resolved_daemon(req: dict, *, timeout: float = 15, instance: str = "") -> dict:
+    """在已知实例 ID 时直接发送请求；若测试 mock 了 _send_to_daemon 则兼容转发。"""
+    if _send_to_daemon is not _ORIG_SEND_TO_DAEMON:
+        return _send_to_daemon(req, timeout=timeout, instance=instance)
+    paths = _instance_paths(instance)
+    return _send_to_socket_path(paths["socket"], req, timeout=timeout)
 
 
 def _daemon_is_running() -> bool:
+    """判断默认实例的 daemon 是否正在运行。"""
     return _daemon_is_running_for_instance("")
 
 
-def _daemon_is_running_for_instance(instance: str = "") -> bool:
-    """判断指定实例的 daemon 是否正在运行。"""
-    resolved_instance = _resolve_instance(instance)
+def _daemon_is_running_for_instance(instance: str = "", *, _resolved: bool = False) -> bool:
+    """判断指定实例的 daemon 是否正在运行（存活进程忙碌时不误删 socket/pid）。"""
+    resolved_instance = instance if (_resolved and instance) else _resolve_instance(instance)
     paths = _instance_paths(resolved_instance)
-    if not Path(paths["socket"]).exists():
+    sock_path = Path(paths["socket"])
+    pid = _read_pid_file(paths["pid"])
+    pid_alive = _is_pid_alive(pid)
+
+    if not sock_path.exists():
         return False
     try:
-        resp = _send_to_daemon({"action": "ping"}, timeout=3, instance=resolved_instance)
-        return resp.get("ok", False)
+        resp = _send_to_socket_path(paths["socket"], {"action": "ping"}, timeout=3)
+        return bool(resp.get("ok", False))
+    except TimeoutError:
+        # daemon 正在处理耗时 CDP 请求时，绝不能删除仍在运行进程的 socket/pid
+        return pid_alive or (pid is None and sock_path.exists())
     except Exception:
-        # socket 文件存在但连不上，清理残留
+        if pid_alive:
+            return True
+        # 仅确认进程已死亡时清理残留 socket 与 pid
         try:
             os.unlink(paths["socket"])
         except FileNotFoundError:
@@ -201,7 +344,7 @@ def _daemon_is_running_for_instance(instance: str = "") -> bool:
 def _start_daemon(instance: str = "") -> None:
     """启动 daemon 进程。"""
     resolved_instance = _resolve_instance(instance)
-    if _daemon_is_running_for_instance(resolved_instance):
+    if _daemon_is_running_for_instance(resolved_instance, _resolved=True):
         return
 
     paths = _instance_paths(resolved_instance)
@@ -209,10 +352,7 @@ def _start_daemon(instance: str = "") -> None:
     env = os.environ.copy()
     env["CHROME_CDP_INSTANCE"] = resolved_instance
 
-    # 用 Popen 后台启动，不等待退出
-    log = open(paths["log"], "a", encoding="utf-8", errors="replace")
     popen_kwargs: dict[str, Any] = {
-        "stdout": log,
         "stderr": subprocess.STDOUT,
         "stdin": subprocess.DEVNULL,
         "env": env,
@@ -225,18 +365,16 @@ def _start_daemon(instance: str = "") -> None:
         )
     else:
         popen_kwargs["start_new_session"] = True
-    try:
+    with open(paths["log"], "a", encoding="utf-8", errors="replace") as log_fp:
         subprocess.Popen(
             [_PYTHON, _DAEMON_SCRIPT, "start", "--instance", resolved_instance],
+            stdout=log_fp,
             **popen_kwargs,
         )
-    finally:
-        log.close()
 
-    # 等待就绪
-    for _ in range(30):  # 最多等 15 秒
+    for _ in range(30):
         time.sleep(0.5)
-        if _daemon_is_running_for_instance(resolved_instance):
+        if _daemon_is_running_for_instance(resolved_instance, _resolved=True):
             return
     raise RuntimeError(f"CDP daemon 启动超时，查看日志: {paths['log']}")
 
@@ -248,7 +386,7 @@ def ensure_daemon(auto_start: bool = False, instance: str = "") -> str:
     只有调用方明确传入 auto_start=True 时，才会拉起 daemon。
     """
     resolved_instance = _resolve_instance(instance)
-    if not _daemon_is_running_for_instance(resolved_instance):
+    if not _daemon_is_running_for_instance(resolved_instance, _resolved=True):
         if not auto_start:
             raise RuntimeError(
                 "CDP daemon 未运行。为避免自动触发 Chrome 授权弹窗，"
@@ -257,6 +395,270 @@ def ensure_daemon(auto_start: bool = False, instance: str = "") -> str:
             )
         _start_daemon(resolved_instance)
     return resolved_instance
+
+
+_ORIG_ENSURE_DAEMON = ensure_daemon
+_ORIG_SEND_TO_DAEMON = _send_to_daemon
+
+
+# ---------------------------------------------------------------------------
+# 短时 Cookie 缓存（内存 + 0600 本地文件）与 TLS 1.2 辅助
+# ---------------------------------------------------------------------------
+def _cookie_cache_dir() -> Path:
+    """返回 Cookie 本地缓存目录路径（权限 0700）。"""
+    override = (os.environ.get("CDP_COOKIE_CACHE_DIR") or "").strip()
+    if override:
+        return Path(override).expanduser()
+    return DAEMON_BASE_DIR / "cookie-cache"
+
+
+def _cookie_cache_disabled() -> bool:
+    """判断是否通过环境变量显式禁用了 Cookie 缓存。"""
+    flag = (os.environ.get("CDP_COOKIE_CACHE_DISABLE") or "").strip().lower()
+    return flag in {"1", "true", "yes", "on"}
+
+
+def _effective_cookie_cache_ttl(cache_ttl: float | None) -> float:
+    """计算生效的 Cookie 缓存 TTL（秒）；<= 0 表示禁用。"""
+    if cache_ttl is not None:
+        try:
+            return float(cache_ttl)
+        except (TypeError, ValueError):
+            return 0.0
+    raw = (os.environ.get("CDP_COOKIE_CACHE_TTL") or "").strip()
+    if raw:
+        try:
+            return float(raw)
+        except ValueError:
+            return _DEFAULT_COOKIE_CACHE_TTL
+    return _DEFAULT_COOKIE_CACHE_TTL
+
+
+def _cookie_origin_key(url: str) -> str:
+    """将目标 URL 归一化为 scheme://netloc 缓存键。"""
+    parsed = urllib.parse.urlparse(str(url or "").strip())
+    if parsed.scheme and parsed.netloc:
+        return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+    return str(url or "").strip().lower()
+
+
+def _cookie_cache_file(instance_key: str, origin_key: str) -> Path:
+    """计算指定实例与域名对应的 0600 缓存文件路径。"""
+    digest = hashlib.sha256(f"{instance_key}|{origin_key}".encode("utf-8")).hexdigest()[:24]
+    return _cookie_cache_dir() / f"cookies_{digest}.json"
+
+
+def _read_cached_cookies(instance_key: str, url: str, ttl: float) -> dict[str, str] | None:
+    """读取未过期的内存或 0600 本地 Cookie 缓存；失败或过期返回 None。"""
+    if ttl <= 0:
+        return None
+    origin_key = _cookie_origin_key(url)
+    mem_key = (instance_key or "default", origin_key)
+    now = time.time()
+
+    with _MEM_COOKIE_CACHE_LOCK:
+        mem_entry = _MEM_COOKIE_CACHE.get(mem_key)
+        if mem_entry is not None:
+            expires_at = float(mem_entry.get("expires_at") or 0.0)
+            cached_at = float(mem_entry.get("cached_at") or 0.0)
+            cookies = mem_entry.get("cookies")
+            if expires_at > now and (now - cached_at) <= ttl and isinstance(cookies, dict) and cookies:
+                return dict(cookies)
+            _MEM_COOKIE_CACHE.pop(mem_key, None)
+
+    cache_file = _cookie_cache_file(instance_key or "default", origin_key)
+    if not cache_file.is_file():
+        return None
+    try:
+        payload = json.loads(cache_file.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            return None
+        expires_at = float(payload.get("expires_at") or 0.0)
+        cached_at = float(payload.get("cached_at") or 0.0)
+        raw_cookies = payload.get("cookies")
+        if expires_at <= now or (now - cached_at) > ttl or not isinstance(raw_cookies, dict) or not raw_cookies:
+            try:
+                cache_file.unlink()
+            except OSError:
+                pass
+            return None
+        cookies = {str(k): str(v) for k, v in raw_cookies.items() if str(k).strip() and v is not None}
+        if not cookies:
+            return None
+        with _MEM_COOKIE_CACHE_LOCK:
+            _MEM_COOKIE_CACHE[mem_key] = {
+                "cached_at": cached_at,
+                "expires_at": expires_at,
+                "cookies": dict(cookies),
+            }
+        return dict(cookies)
+    except Exception:
+        return None
+
+
+def _write_cached_cookies(instance_key: str, url: str, cookies: dict[str, str], ttl: float) -> None:
+    """将 Cookie 写入进程内存与 0600 受限本地缓存文件。"""
+    if ttl <= 0 or not cookies:
+        return
+    origin_key = _cookie_origin_key(url)
+    norm_instance = instance_key or "default"
+    mem_key = (norm_instance, origin_key)
+    now = time.time()
+    expires_at = now + ttl
+    clean_cookies = {str(k): str(v) for k, v in cookies.items() if str(k).strip() and v is not None}
+    if not clean_cookies:
+        return
+
+    with _MEM_COOKIE_CACHE_LOCK:
+        _MEM_COOKIE_CACHE[mem_key] = {
+            "cached_at": now,
+            "expires_at": expires_at,
+            "cookies": dict(clean_cookies),
+        }
+
+    cache_dir = _cookie_cache_dir()
+    cache_file = _cookie_cache_file(norm_instance, origin_key)
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(cache_dir, 0o700)
+        payload = json.dumps(
+            {
+                "instance": norm_instance,
+                "origin": origin_key,
+                "cached_at": now,
+                "expires_at": expires_at,
+                "cookies": clean_cookies,
+            },
+            ensure_ascii=False,
+        )
+        fd, tmp_name = tempfile.mkstemp(prefix=".cookies_", suffix=".tmp", dir=str(cache_dir))
+        try:
+            os.chmod(tmp_name, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fp:
+                fp.write(payload)
+            os.chmod(tmp_name, 0o600)
+            os.replace(tmp_name, cache_file)
+            os.chmod(cache_file, 0o600)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+    except Exception:
+        pass
+
+
+def clear_cookie_cache(url: str = "", instance: str = "") -> int:
+    """清理内存与本地 0600 Cookie 缓存，返回删除的条目数量。"""
+    removed = 0
+    origin_filter = _cookie_origin_key(url) if url else ""
+    inst_filter = str(instance or "").strip()
+
+    with _MEM_COOKIE_CACHE_LOCK:
+        for key in list(_MEM_COOKIE_CACHE.keys()):
+            k_inst, k_origin = key
+            if inst_filter and k_inst != inst_filter:
+                continue
+            if origin_filter and k_origin != origin_filter:
+                continue
+            _MEM_COOKIE_CACHE.pop(key, None)
+            removed += 1
+
+    cache_dir = _cookie_cache_dir()
+    if cache_dir.is_dir():
+        for item in cache_dir.glob("cookies_*.json"):
+            try:
+                if origin_filter or inst_filter:
+                    data = json.loads(item.read_text(encoding="utf-8"))
+                    if inst_filter and data.get("instance") != inst_filter:
+                        continue
+                    if origin_filter and data.get("origin") != origin_filter:
+                        continue
+                item.unlink()
+                removed += 1
+            except Exception:
+                continue
+    return removed
+
+
+def create_tls12_ssl_context(
+    *,
+    verify: bool = True,
+    ca_bundle: str | None = None,
+    min_tls_v12: bool = True,
+) -> ssl.SSLContext:
+    """构造强制 TLS 1.2+ 的 SSLContext，兼容内网网关避免 SSLEOFError。"""
+    if verify:
+        ctx = ssl.create_default_context(cafile=ca_bundle)
+    else:
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    if min_tls_v12 and hasattr(ssl, "TLSVersion"):
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    return ctx
+
+
+try:
+    from requests.adapters import HTTPAdapter as _RequestsHTTPAdapter  # type: ignore
+except Exception:  # pragma: no cover
+    _RequestsHTTPAdapter = object  # type: ignore
+
+
+class Tls12HttpAdapter(_RequestsHTTPAdapter):  # type: ignore[misc]
+    """为 requests.Session 注入 TLS 1.2+ SSLContext 的 HTTPS 适配器。"""
+
+    def __init__(
+        self,
+        *,
+        verify: bool = True,
+        ca_bundle: str | None = None,
+        min_tls_v12: bool = True,
+        **kwargs: Any,
+    ) -> None:
+        """初始化适配器并保存 TLS 上下文构造参数。"""
+        self._tls_verify = verify
+        self._tls_ca_bundle = ca_bundle
+        self._min_tls_v12 = min_tls_v12
+        self._ssl_context = create_tls12_ssl_context(
+            verify=verify,
+            ca_bundle=ca_bundle,
+            min_tls_v12=min_tls_v12,
+        )
+        super().__init__(**kwargs)
+
+    def init_poolmanager(self, *args: Any, **kwargs: Any) -> Any:
+        """为 urllib3 PoolManager 挂载 TLS 1.2+ SSLContext。"""
+        kwargs["ssl_context"] = self._ssl_context
+        return super().init_poolmanager(*args, **kwargs)
+
+    def proxy_manager_for(self, *args: Any, **kwargs: Any) -> Any:
+        """为代理连接池同样挂载 TLS 1.2+ SSLContext。"""
+        kwargs["ssl_context"] = self._ssl_context
+        return super().proxy_manager_for(*args, **kwargs)
+
+
+def create_http_session(
+    *,
+    verify: bool = True,
+    ca_bundle: str | None = None,
+    min_tls_v12: bool = True,
+    cookies: Mapping[str, str] | None = None,
+) -> Any:
+    """创建已挂载 TLS 1.2+ 适配器与可选内存 Cookie 的 requests.Session。"""
+    import requests
+
+    session = requests.Session()
+    session.verify = ca_bundle if (verify and ca_bundle) else verify
+    if callable(getattr(session, "mount", None)):
+        session.mount(
+            "https://",
+            Tls12HttpAdapter(verify=verify, ca_bundle=ca_bundle, min_tls_v12=min_tls_v12),
+        )
+    if cookies:
+        session.cookies.update({str(k): str(v) for k, v in cookies.items()})
+    return session
 
 
 # ---------------------------------------------------------------------------
@@ -278,22 +680,47 @@ def get_all_cookies(auto_start: bool = False, instance: str = "") -> list[dict]:
         此函数仅适用于 CLI 展示、调试分析等内部场景。
     """
     resolved_instance = ensure_daemon(auto_start=auto_start, instance=instance)
-    resp = _send_to_daemon({"action": "get_cookies"}, instance=resolved_instance)
+    resp = _dispatch_to_resolved_daemon({"action": "get_cookies"}, instance=resolved_instance)
     if not resp.get("ok"):
         raise RuntimeError(f"get_cookies failed: {resp.get('error', '?')}")
     return resp.get("cookies", [])
 
 
-def get_cookies(url: str, auto_start: bool = False, instance: str = "") -> dict[str, str]:
-    """获取指定 URL 域名的 cookie。
+def get_cookies(
+    url: str,
+    auto_start: bool = False,
+    instance: str = "",
+    *,
+    use_cache: bool = True,
+    cache_ttl: float | None = None,
+) -> dict[str, str]:
+    """获取指定 URL 域名的 cookie（支持内存与 0600 短时缓存及显式禁用开关）。
 
     :param url: 目标 URL，如 "https://bdp-cn.tuya-inc.com:7799"
     :param auto_start: daemon 未运行时是否显式自动启动
+    :param instance: 可选 Chrome 实例 ID/alias/端口
+    :param use_cache: 是否启用短时缓存（默认 True，传 False 可强制实时读取）
+    :param cache_ttl: 缓存有效期（秒）；<= 0 时关闭缓存
     :return: {cookie_name: cookie_value} 字典
     :raises RuntimeError: daemon 不可用或无匹配 cookie
     """
+    ttl = _effective_cookie_cache_ttl(cache_ttl)
+    rpc_mocked = (ensure_daemon is not _ORIG_ENSURE_DAEMON) or (_send_to_daemon is not _ORIG_SEND_TO_DAEMON)
+    cache_enabled = bool(use_cache) and not _cookie_cache_disabled() and ttl > 0 and not rpc_mocked
+
+    cache_instance = str(instance or os.environ.get("CHROME_CDP_INSTANCE", "") or "").strip()
+    if cache_enabled:
+        if not cache_instance:
+            cache_instance = _find_single_live_runtime_instance() or "default"
+        cached = _read_cached_cookies(cache_instance, url, ttl)
+        if cached:
+            return cached
+
     resolved_instance = ensure_daemon(auto_start=auto_start, instance=instance)
-    resp = _send_to_daemon({"action": "get_cookies_for_url", "url": url}, instance=resolved_instance)
+    resp = _dispatch_to_resolved_daemon(
+        {"action": "get_cookies_for_url", "url": url},
+        instance=resolved_instance,
+    )
     if not resp.get("ok"):
         raise RuntimeError(f"get_cookies({url}) failed: {resp.get('error', '?')}")
     raw_cookies = resp.get("cookies", [])
@@ -307,7 +734,82 @@ def get_cookies(url: str, auto_start: bool = False, instance: str = "") -> dict[
 
     if not cookies:
         raise RuntimeError(f"未读取到 {url} 的 cookie，请确认已在浏览器登录")
+
+    if cache_enabled:
+        _write_cached_cookies(resolved_instance, url, cookies, ttl)
+        if cache_instance and cache_instance != resolved_instance:
+            _write_cached_cookies(cache_instance, url, cookies, ttl)
     return cookies
+
+
+def try_get_cookies(
+    url: str,
+    auto_start: bool = False,
+    instance: str = "",
+    *,
+    use_cache: bool = True,
+    cache_ttl: float | None = None,
+) -> dict[str, str]:
+    """尽力获取指定 URL 的 cookie；失败时返回空 dict，便于下游 skill 静默降级。
+
+    该函数仍然遵守 `auto_start=False` 默认值：daemon 未运行时不会自动启动，
+    也不会连接 Chrome 或触发授权弹窗。
+    """
+    try:
+        if use_cache is True and cache_ttl is None:
+            return get_cookies(url, auto_start=auto_start, instance=instance)
+        return get_cookies(
+            url,
+            auto_start=auto_start,
+            instance=instance,
+            use_cache=use_cache,
+            cache_ttl=cache_ttl,
+        )
+    except Exception:
+        return {}
+
+
+def get_cookie_header(
+    url: str,
+    auto_start: bool = False,
+    instance: str = "",
+    *,
+    use_cache: bool = True,
+    cache_ttl: float | None = None,
+) -> str:
+    """获取适合 requests/curl 复用的 Cookie 头值（不含 `Cookie:` 前缀）。"""
+    if use_cache is True and cache_ttl is None:
+        cookies = get_cookies(url, auto_start=auto_start, instance=instance)
+    else:
+        cookies = get_cookies(
+            url,
+            auto_start=auto_start,
+            instance=instance,
+            use_cache=use_cache,
+            cache_ttl=cache_ttl,
+        )
+    return "; ".join(f"{name}={value}" for name, value in cookies.items())
+
+
+def try_get_cookie_header(
+    url: str,
+    auto_start: bool = False,
+    instance: str = "",
+    *,
+    use_cache: bool = True,
+    cache_ttl: float | None = None,
+) -> str:
+    """尽力获取 Cookie 头值；失败时返回空字符串。"""
+    try:
+        return get_cookie_header(
+            url,
+            auto_start=auto_start,
+            instance=instance,
+            use_cache=use_cache,
+            cache_ttl=cache_ttl,
+        )
+    except Exception:
+        return ""
 
 
 def get_storage(
@@ -325,7 +827,7 @@ def get_storage(
     :param auto_start: daemon 未运行时是否显式自动启动
     """
     resolved_instance = ensure_daemon(auto_start=auto_start, instance=instance)
-    resp = _send_to_daemon({
+    resp = _dispatch_to_resolved_daemon({
         "action": "local_storage_get",
         "key": key,
         "storage": storage,
@@ -350,7 +852,7 @@ def get_auth_material(
     CLI 为安全默认会脱敏；SDK 面向下游 skill，返回 reveal=True 的结果。
     """
     resolved_instance = ensure_daemon(auto_start=auto_start, instance=instance)
-    resp = _send_to_daemon({
+    resp = _dispatch_to_resolved_daemon({
         "action": "auth_material",
         "url": url,
         "target": target,
@@ -389,7 +891,7 @@ def request_auth_token(
     :param verify: requests SSL verify 参数
     """
     resolved_instance = ensure_daemon(auto_start=auto_start, instance=instance)
-    resp = _send_to_daemon({
+    resp = _dispatch_to_resolved_daemon({
         "action": "auth_token",
         "request_url": request_url,
         "method": method,
@@ -425,28 +927,55 @@ def cdp_call(
     req: dict[str, Any] = {"action": "cdp_call", "method": method}
     if params:
         req["params"] = params
-    resp = _send_to_daemon(req, instance=resolved_instance)
+    resp = _dispatch_to_resolved_daemon(req, instance=resolved_instance)
     if not resp.get("ok"):
         raise RuntimeError(f"cdp_call({method}) failed: {resp.get('error', '?')}")
     return resp.get("result", {})
 
 
 def daemon_status(instance: str = "") -> dict:
-    """查询 daemon 状态。"""
+    """查询 daemon 状态；无参时只看 runtime socket，不探测 Chrome。"""
+    if not str(instance or os.environ.get("CHROME_CDP_INSTANCE", "") or "").strip():
+        statuses = []
+        seen_keys: set[str] = set()
+        for runtime_id in _runtime_instance_ids():
+            paths = _instance_paths(runtime_id)
+            if not Path(paths["socket"]).exists():
+                key = f"runtime:{runtime_id}"
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    statuses.append({"runtime_instance": runtime_id, "running": False})
+                continue
+            try:
+                resp = _send_to_socket_path(paths["socket"], {"action": "ping"}, timeout=3)
+                key = str(resp.get("instance_id") or runtime_id)
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                statuses.append({"runtime_instance": runtime_id, "running": bool(resp.get("ok")), **resp})
+            except Exception as exc:
+                key = f"runtime:{runtime_id}"
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    statuses.append({"runtime_instance": runtime_id, "running": False, "error": str(exc)})
+        if len(statuses) == 1:
+            return statuses[0]
+        return {"running": any(bool(item.get("running")) for item in statuses), "instances": statuses}
+
     resolved_instance = _resolve_instance(instance)
-    if not _daemon_is_running_for_instance(resolved_instance):
-        return {"running": False}
-    resp = _send_to_daemon({"action": "ping"}, timeout=3, instance=resolved_instance)
-    return {"running": True, **resp}
+    if not _daemon_is_running_for_instance(resolved_instance, _resolved=True):
+        return {"runtime_instance": resolved_instance, "running": False}
+    resp = _dispatch_to_resolved_daemon({"action": "ping"}, timeout=3, instance=resolved_instance)
+    return {"runtime_instance": resolved_instance, "running": True, **resp}
 
 
 def stop_daemon(instance: str = "") -> None:
     """停止 daemon。"""
     resolved_instance = _resolve_instance(instance)
-    if not _daemon_is_running_for_instance(resolved_instance):
+    if not _daemon_is_running_for_instance(resolved_instance, _resolved=True):
         return
     try:
-        _send_to_daemon({"action": "stop"}, timeout=5, instance=resolved_instance)
+        _dispatch_to_resolved_daemon({"action": "stop"}, timeout=5, instance=resolved_instance)
     except Exception:
         pass
 
@@ -475,7 +1004,7 @@ def page_call(
     }
     if params:
         req["params"] = params
-    resp = _send_to_daemon(req, instance=resolved_instance)
+    resp = _dispatch_to_resolved_daemon(req, instance=resolved_instance)
     if not resp.get("ok"):
         raise RuntimeError(f"page_call({method}) failed: {resp.get('error', '?')}")
     return resp.get("result", {})

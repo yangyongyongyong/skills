@@ -22,9 +22,11 @@ from __future__ import annotations
 import hmac
 import json
 import os
+import re
 import secrets
 import signal
 import socket
+import ssl
 import subprocess
 import sys
 import threading
@@ -48,8 +50,6 @@ import websocket
 # 路径（按实例隔离，避免多 Chrome 实例串连）
 # ---------------------------------------------------------------------------
 DAEMON_BASE_DIR = Path.home() / ".chrome-cdp-daemon"
-
-
 def _ipc_endpoint_filename() -> str:
     """Windows Python 未提供 AF_UNIX；Windows 用回环 TCP 端点文件替代。"""
     return "cdp.ipc.json" if sys.platform == "win32" else "cdp.sock"
@@ -84,7 +84,13 @@ def _known_chrome_user_data_dirs() -> dict[str, Path]:
         "chromium": config / "chromium",
     }
 
-
+_NON_INSTANCE_DIRS = frozenset({
+    "cache",
+    "cookie-cache",
+    "capture-flows",
+    "capture-guides",
+    "snapshot-baselines",
+})
 CURRENT_INSTANCE_ID = ""
 DAEMON_DIR = DAEMON_BASE_DIR / "default"
 SOCKET_PATH = str(DAEMON_DIR / _ipc_endpoint_filename())
@@ -386,8 +392,33 @@ def _filter_cookies_for_url(cookies: list[dict], url: str) -> list[dict]:
     ]
 
 
+_FIXED_PORT_CDP_MODES = frozenset({
+    "port",
+    "remote_debugging_port",
+    "scheme2_remote_debugging_port",
+})
+
+
+def _is_fixed_port_cdp_mode(
+    cdp_mode: str,
+    selected_instance: dict[str, Any] | None = None,
+) -> bool:
+    """判断当前连接模式是否为固定调试端口模式（不会弹出 Chrome 远程调试授权框）。"""
+    mode = str(cdp_mode or "").strip().lower()
+    if mode in _FIXED_PORT_CDP_MODES:
+        return True
+    if isinstance(selected_instance, dict):
+        source = str(selected_instance.get("source") or "").strip().lower()
+        if source in _FIXED_PORT_CDP_MODES:
+            return True
+        command = str(selected_instance.get("command") or "")
+        if "--remote-debugging-port" in command:
+            return True
+    return False
+
+
 def _auth_prompt_applescript(timeout: float) -> str:
-    """生成用于点击 Chrome 远程调试授权 sheet 的 AppleScript。"""
+    """生成用于点击 Chrome 远程调试授权 sheet 的 AppleScript（后台执行，不置顶 Chrome）。"""
     return f'''
 set deadlineDate to (current date) + {timeout}
 set fallbackDate to (current date) + 1.5
@@ -442,7 +473,6 @@ tell application "System Events"
         repeat with appName in chromeApps
             if exists process (appName as text) then
                 tell process (appName as text)
-                    set frontmost to true
                     repeat with winObj in windows
                         repeat with sheetObj in sheets of winObj
                             set sheetText to ""
@@ -508,9 +538,18 @@ return "not_found"
 '''
 
 
-def _start_auth_prompt_autoclicker() -> subprocess.Popen | None:
-    """启动短生命周期 AppleScript watcher，自动点击 Chrome 远程调试授权 sheet。"""
+def _start_auth_prompt_autoclicker(
+    cdp_mode: str = "",
+    selected_instance: dict[str, Any] | None = None,
+) -> subprocess.Popen | None:
+    """启动短生命周期 AppleScript watcher，自动点击 Chrome 远程调试授权 sheet。
+
+    仅在非固定调试端口模式（如 DevToolsActivePort / pipe 等可能弹授权框的场景）
+    且开启 AUTH_AUTO_CLICK_ENABLED 时于 macOS 后台启动；固定调试端口模式直接返回 None。
+    """
     global _AUTH_WATCHER_PROC
+    if _is_fixed_port_cdp_mode(cdp_mode, selected_instance):
+        return None
     if not AUTH_AUTO_CLICK_ENABLED or sys.platform not in ("darwin", "win32"):
         return None
     with _AUTH_WATCHER_LOCK:
@@ -1080,6 +1119,8 @@ class CdpConnection:
         self._fatal_reason = ""
         self._inflight_requests = 0
         self._cdp_mode = "unknown"
+        self._last_attempted_cdp_mode = "unknown"
+        self._last_attempted_instance: dict[str, Any] = {}
         self._connection_session_id = ""
         # pages 缓存：由 Target 事件实时维护，避免每次 list_pages 都发 CDP 请求
         # key = targetId, value = {targetId, url, title, type}
@@ -1099,66 +1140,78 @@ class CdpConnection:
         return self._ws_url
 
     def connect(self) -> None:
-        """建立连接（会触发一次授权弹窗）。含 browser ID 过期时的自动刷新。"""
+        """建立连接（非固定调试端口模式下会按配置启动后台授权监听）。含 browser ID 过期时的自动刷新。"""
         with self._lock:
-            if self._fatal_reason:
-                raise RuntimeError(self._fatal_reason)
-            # 多个 client/心跳可能在浏览器重启后同时触发重连。
-            # 第一个线程连上后，后续线程进入这里应直接复用，避免再次触发 Chrome 授权 sheet。
-            if self._ws:
-                try:
-                    self._call_locked("Browser.getVersion")
-                    return
-                except Exception as exc:
-                    self._last_error = str(exc)
-                    try:
-                        self._ws.close()
-                    except Exception:
-                        pass
-                    self._ws = None
-            ws_url, cdp_mode, selected_instance = _discover_ws_url(self._instance_selector)
-            _log(f"connecting to {ws_url}")
-            _start_auth_prompt_autoclicker()
+            self._connect_locked()
+
+    def _connect_locked(self) -> None:
+        """在已持 _lock 的状态下建立或复用 CDP WebSocket 连接。"""
+        if self._fatal_reason:
+            raise RuntimeError(self._fatal_reason)
+        # 多个 client/心跳可能在浏览器重启后同时触发重连。
+        # 第一个线程连上后，后续线程进入这里应直接复用，避免再次触发 Chrome 授权 sheet。
+        if self._ws:
             try:
-                ws = websocket.create_connection(ws_url, timeout=15, suppress_origin=True)
+                self._call_locked("Browser.getVersion")
+                return
             except Exception as exc:
-                # browser ID 可能过期（404），尝试从 /json/version 刷新
-                if "404" in str(exc):
-                    refreshed = _refresh_ws_from_json_version(ws_url)
-                    if refreshed and refreshed != ws_url:
-                        _log(f"browser ID expired, refreshed to {refreshed}")
-                        ws = websocket.create_connection(refreshed, timeout=15, suppress_origin=True)
-                        ws_url = refreshed
-                    else:
-                        raise
+                self._last_error = str(exc)
+                try:
+                    self._ws.close()
+                except Exception:
+                    pass
+                self._ws = None
+        ws_url, cdp_mode, selected_instance = _discover_ws_url(self._instance_selector)
+        self._last_attempted_cdp_mode = cdp_mode
+        self._last_attempted_instance = selected_instance if isinstance(selected_instance, dict) else {}
+        _log(f"connecting to {ws_url}")
+        # 仅非固定调试端口模式（如 default-profile pipe / DevToolsActivePort）才可能弹授权框；
+        # 固定调试端口模式（如 --remote-debugging-port=9222）建连零 AppleScript 干扰。
+        if not _is_fixed_port_cdp_mode(cdp_mode, selected_instance):
+            _start_auth_prompt_autoclicker(
+                cdp_mode=cdp_mode,
+                selected_instance=selected_instance,
+            )
+        try:
+            ws = websocket.create_connection(ws_url, timeout=15, suppress_origin=True)
+        except Exception as exc:
+            # browser ID 可能过期（404），尝试从 /json/version 刷新
+            if "404" in str(exc):
+                refreshed = _refresh_ws_from_json_version(ws_url)
+                if refreshed and refreshed != ws_url:
+                    _log(f"browser ID expired, refreshed to {refreshed}")
+                    ws = websocket.create_connection(refreshed, timeout=15, suppress_origin=True)
+                    ws_url = refreshed
                 else:
                     raise
-            ws.settimeout(60)
-            self._ws = ws
-            self._ws_url = ws_url
-            self._cdp_mode = cdp_mode
-            self._selected_instance = selected_instance
-            self._connection_session_id = uuid.uuid4().hex
-            self._msg_id = 0
-            result = self._call_locked("Browser.getVersion")
-            now = time.time()
-            if self._connected_at:
-                self._reconnect_count += 1
-            self._connected_at = now
-            self._last_ok_at = now
-            self._last_error = ""
-            self._consecutive_connect_failures = 0
-            _log(f"connected: {result.get('product', '?')}")
-            # 订阅 Target 生命周期事件，用于实时维护 pages 缓存
-            try:
-                self._call_locked("Target.setDiscoverTargets", {"discover": True})
-                # 首连后立即可用，页面缓存重建放到后台做，避免阻塞首个请求。
-                threading.Thread(
-                    target=self._rebuild_pages_cache_after_connect,
-                    daemon=True,
-                ).start()
-            except Exception as exc:
-                _log(f"Target discovery setup failed (non-fatal): {exc}", level="WARN")
+            else:
+                raise
+        ws.settimeout(60)
+        self._ws = ws
+        self._ws_url = ws_url
+        self._cdp_mode = cdp_mode
+        self._selected_instance = selected_instance
+        self._connection_session_id = uuid.uuid4().hex
+        self._msg_id = 0
+        result = self._call_locked("Browser.getVersion")
+        now = time.time()
+        if self._connected_at:
+            self._reconnect_count += 1
+        self._connected_at = now
+        self._last_ok_at = now
+        self._last_error = ""
+        self._consecutive_connect_failures = 0
+        _log(f"connected: {result.get('product', '?')}")
+        # 订阅 Target 生命周期事件，用于实时维护 pages 缓存
+        try:
+            self._call_locked("Target.setDiscoverTargets", {"discover": True})
+            # 首连后立即可用，页面缓存重建放到后台做，避免阻塞首个请求。
+            threading.Thread(
+                target=self._rebuild_pages_cache_after_connect,
+                daemon=True,
+            ).start()
+        except Exception as exc:
+            _log(f"Target discovery setup failed (non-fatal): {exc}", level="WARN")
 
     def _rebuild_pages_cache_after_connect(self) -> None:
         """连接建立后在后台补建页面缓存，减少首连阻塞。"""
@@ -1170,10 +1223,10 @@ class CdpConnection:
         except Exception as exc:
             _log(f"async rebuild pages cache failed: {exc}", level="WARN")
 
-    def _rebuild_pages_cache_locked(self) -> None:
-        """重建 pages 缓存（在已持 _lock 的状态下调用）。"""
+    def _rebuild_pages_cache_locked(self, timeout_sec: float = 3.0) -> None:
+        """重建 pages 缓存（在已持 _lock 的状态下调用，默认短超时）。"""
         try:
-            result = self._call_locked("Target.getTargets")
+            result = self._call_locked("Target.getTargets", timeout_sec=timeout_sec)
             infos = result.get("targetInfos", [])
             with self._pages_cache_lock:
                 self._pages_cache = {
@@ -1188,6 +1241,13 @@ class CdpConnection:
                 }
         except Exception as exc:
             _log(f"rebuild pages cache failed: {exc}", level="WARN")
+
+    def refresh_pages_cache(self, timeout_sec: float = 2.5) -> list[dict]:
+        """带短超时刷新 pages_cache，避免长期阻塞主守护进程。"""
+        with self._lock:
+            if self._ws:
+                self._rebuild_pages_cache_locked(timeout_sec=timeout_sec)
+        return self.get_pages()
 
     def _handle_target_event(self, method: str, params: dict) -> None:
         """处理 Target.* 事件，实时维护 pages 缓存（不持 _lock，使用独立锁）。"""
@@ -1255,8 +1315,13 @@ class CdpConnection:
         with self._last_activated_lock:
             return self._last_activated_target
 
-    def _call_locked(self, method: str, params: dict | None = None) -> dict:
-        """在已持锁的状态下发送 CDP 命令。"""
+    def _call_locked(
+        self,
+        method: str,
+        params: dict | None = None,
+        timeout_sec: float | None = None,
+    ) -> dict:
+        """在已持锁的状态下发送 CDP 命令，带显式单步 deadline 防止事件帧洪峰死等。"""
         if not self._ws:
             raise RuntimeError("not connected")
         self._msg_id += 1
@@ -1265,9 +1330,26 @@ class CdpConnection:
         if params:
             payload["params"] = params
         self._inflight_requests += 1
+        old_timeout = None
+        if timeout_sec is not None and timeout_sec > 0:
+            try:
+                old_timeout = self._ws.gettimeout()
+                self._ws.settimeout(float(timeout_sec))
+            except Exception:
+                old_timeout = None
+        effective_timeout = float(timeout_sec) if (timeout_sec is not None and timeout_sec > 0) else 60.0
+        deadline = time.monotonic() + effective_timeout
         try:
             self._ws.send(json.dumps(payload))
             while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(f"CDP {method} timed out after {effective_timeout}s")
+                if timeout_sec is not None and timeout_sec > 0:
+                    try:
+                        self._ws.settimeout(max(0.05, remaining))
+                    except Exception:
+                        pass
                 raw = self._ws.recv()
                 msg = json.loads(raw if isinstance(raw, str) else raw.decode())
                 # 事件帧（无 id）：喂给缓存维护，继续等响应
@@ -1292,11 +1374,21 @@ class CdpConnection:
                     return msg.get("result", {})
         finally:
             self._inflight_requests = max(0, self._inflight_requests - 1)
+            if old_timeout is not None:
+                try:
+                    self._ws.settimeout(old_timeout)
+                except Exception:
+                    pass
 
-    def call(self, method: str, params: dict | None = None) -> dict:
+    def call(
+        self,
+        method: str,
+        params: dict | None = None,
+        timeout_sec: float | None = None,
+    ) -> dict:
         """线程安全的 CDP 调用。"""
         with self._lock:
-            return self._call_locked(method, params)
+            return self._call_locked(method, params, timeout_sec=timeout_sec)
 
     def get_all_cookies(self) -> list[dict]:
         """获取浏览器所有 cookie（线程安全）。"""
@@ -1349,7 +1441,13 @@ class CdpConnection:
                     f"{attempt}/{MAX_CONSECUTIVE_CONNECT_FAILURES} failed: {exc}",
                     level="WARN",
                 )
-                if AUTH_AUTO_CLICK_ENABLED and "timed out" in str(exc).lower():
+                if (
+                    AUTH_AUTO_CLICK_ENABLED
+                    and not _is_fixed_port_cdp_mode(
+                        self._last_attempted_cdp_mode, self._last_attempted_instance
+                    )
+                    and "timed out" in str(exc).lower()
+                ):
                     _log(
                         "connect timed out while auth auto-click is enabled; "
                         "stop retrying to avoid stacking Chrome auth sheets",
@@ -1406,32 +1504,36 @@ class CdpConnection:
                 _log(f"heartbeat failed: {exc}", level="WARN")
 
     def should_exit_daemon(self) -> bool:
-        with self._lock:
-            return bool(self._fatal_reason)
+        """非阻塞读取致命退出标记。"""
+        return bool(self._fatal_reason)
 
     def metrics(self) -> dict[str, Any]:
-        with self._lock:
-            now = time.time()
-            return {
-                "status": "running",
-                "pid": os.getpid(),
-                "instance_id": self._selected_instance.get("instance_id", self._instance_selector),
-                "instance": self._selected_instance,
-                "ws_connected": self._ws is not None,
-                "ws_url": self._ws_url,
-                "cdp_mode": self._cdp_mode,
-                "connection_session_id": self._connection_session_id,
-                "auth_autoclick_enabled": AUTH_AUTO_CLICK_ENABLED and sys.platform in ("darwin", "win32"),
-                "uptime_sec": int(max(0, now - self._started_at)),
-                "connected_since": int(self._connected_at) if self._connected_at else 0,
-                "last_ok_at": int(self._last_ok_at) if self._last_ok_at else 0,
-                "last_error": self._last_error,
-                "reconnect_count": self._reconnect_count,
-                "connect_failures_total": self._connect_failures_total,
-                "consecutive_connect_failures": self._consecutive_connect_failures,
-                "inflight_requests": self._inflight_requests,
-                "fatal_reason": self._fatal_reason,
-            }
+        """非阻塞返回守护进程健康指标，避免 ping/status 被慢 CDP 调用饿死。"""
+        now = time.time()
+        selected = dict(self._selected_instance) if isinstance(self._selected_instance, dict) else {}
+        with self._pages_cache_lock:
+            pages_cached = sum(1 for item in self._pages_cache.values() if item.get("type") == "page")
+        return {
+            "status": "running",
+            "pid": os.getpid(),
+            "instance_id": selected.get("instance_id", self._instance_selector),
+            "instance": selected,
+            "ws_connected": self._ws is not None,
+            "ws_url": self._ws_url,
+            "cdp_mode": self._cdp_mode,
+            "connection_session_id": self._connection_session_id,
+            "auth_autoclick_enabled": AUTH_AUTO_CLICK_ENABLED and sys.platform in ("darwin", "win32"),
+            "uptime_sec": int(max(0, now - self._started_at)),
+            "connected_since": int(self._connected_at) if self._connected_at else 0,
+            "last_ok_at": int(self._last_ok_at) if self._last_ok_at else 0,
+            "last_error": self._last_error,
+            "reconnect_count": self._reconnect_count,
+            "connect_failures_total": self._connect_failures_total,
+            "consecutive_connect_failures": self._consecutive_connect_failures,
+            "inflight_requests": self._inflight_requests,
+            "pages_cached": pages_cached,
+            "fatal_reason": self._fatal_reason,
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -2756,7 +2858,10 @@ def _request_auth_token_from_cookies(
     reveal: bool = False,
 ) -> dict[str, Any]:
     """用浏览器 cookie 请求任意 token 接口，并按用户规则提取 token。"""
+    from cdp_client import Tls12HttpAdapter
     session = requests.Session()
+    if callable(getattr(session, "mount", None)):
+        session.mount("https://", Tls12HttpAdapter(verify=verify, min_tls_v12=True))
     session.cookies.update(cookies)
     req_headers = {str(k): str(v) for k, v in (headers or {}).items()}
     json_body: Any = None
@@ -3227,6 +3332,280 @@ def _auth_template_from_requests(
     }
 
 
+
+def _infer_json_schema(value: Any, *, depth: int = 0, max_depth: int = 6) -> dict[str, Any]:
+    """从样例数据递归推导简化 JSON Schema，便于 CLI 脚手架生成代码与单测。"""
+    if depth >= max_depth:
+        return {"type": "any"}
+    if value is None:
+        return {"type": "null"}
+    if isinstance(value, bool):
+        return {"type": "boolean"}
+    if isinstance(value, int):
+        return {"type": "integer"}
+    if isinstance(value, float):
+        return {"type": "number"}
+    if isinstance(value, str):
+        return {"type": "string"}
+    if isinstance(value, list):
+        schema: dict[str, Any] = {"type": "array"}
+        if value:
+            schema["items"] = _infer_json_schema(value[0], depth=depth + 1, max_depth=max_depth)
+        return schema
+    if isinstance(value, dict):
+        props: dict[str, Any] = {}
+        required: list[str] = []
+        for idx, (k, v) in enumerate(value.items()):
+            if idx >= 40:
+                break
+            key_str = str(k)
+            props[key_str] = _infer_json_schema(v, depth=depth + 1, max_depth=max_depth)
+            if v is not None:
+                required.append(key_str)
+        out: dict[str, Any] = {"type": "object", "properties": props}
+        if required:
+            out["required"] = required
+        return out
+    return {"type": type(value).__name__}
+
+
+def _is_sensitive_contract_key(key_name: str) -> bool:
+    """判断 JSON/Query 字段名是否属于凭据敏感字段。"""
+    lowered = str(key_name or "").strip().lower()
+    if not lowered:
+        return False
+    markers = (
+        "token",
+        "cookie",
+        "secret",
+        "password",
+        "passwd",
+        "authorization",
+        "credential",
+        "sid",
+        "csrf",
+        "ticket",
+    )
+    return any(marker in lowered for marker in markers)
+
+
+def _redact_contract_data(value: Any, key_name: str = "", *, depth: int = 0) -> Any:
+    """对契约示例载荷做递归脱敏并限制体积。"""
+    if key_name and _is_sensitive_contract_key(key_name):
+        return "<REDACTED>"
+    if depth > 6:
+        return "<truncated>"
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for idx, (k, v) in enumerate(value.items()):
+            if idx >= 40:
+                out["__truncated__"] = f"+{len(value) - 40} keys"
+                break
+            k_str = str(k)
+            out[k_str] = _redact_contract_data(v, k_str, depth=depth + 1)
+        return out
+    if isinstance(value, list):
+        return [_redact_contract_data(item, "", depth=depth + 1) for item in value[:2]]
+    if isinstance(value, str) and len(value) > 500:
+        return value[:500] + "..."
+    return value
+
+
+def _extract_contract_response_body(req: dict[str, Any]) -> Any:
+    """提取抓包请求中的响应 JSON/文本（支持大响应落盘文件回读）。"""
+    parsed = _response_json_body(req)
+    if parsed is not None:
+        return parsed
+    raw = req.get("responseBody")
+    if raw is None and req.get("responseBodyFile"):
+        body_file = Path(str(req.get("responseBodyFile")))
+        if body_file.is_file() and body_file.stat().st_size <= 512 * 1024:
+            try:
+                raw = body_file.read_text(encoding="utf-8", errors="replace")
+            except Exception:
+                raw = None
+    if isinstance(raw, str):
+        parsed = _json_maybe(raw)
+        return parsed if parsed is not None else raw[:1000]
+    return raw
+
+
+def _operation_name_from_endpoint(method: str, path: str) -> str:
+    """根据 HTTP 方法与路径生成稳定 Python 函数风格操作名。"""
+    clean = re.sub(r"[^A-Za-z0-9]+", "_", str(path or "").strip("/")).strip("_").lower()
+    if not clean:
+        clean = "root"
+    parts = [part for part in clean.split("_") if part]
+    tail = "_".join(parts[-4:]) if len(parts) > 4 else "_".join(parts)
+    return f"{method.lower()}_{tail}"
+
+
+def _sanitize_headers_template(headers: dict[str, Any]) -> tuple[dict[str, str], list[str]]:
+    """生成脱敏请求头模板并提取 Cookie 键名列表。"""
+    template: dict[str, str] = {}
+    cookie_keys: list[str] = []
+    skip = {
+        "host",
+        "connection",
+        "content-length",
+        "accept-encoding",
+        "user-agent",
+        "accept-language",
+    }
+    for k, v in headers.items():
+        key = str(k)
+        lower = key.lower()
+        if lower in skip:
+            continue
+        if lower == "cookie":
+            for part in str(v or "").split(";"):
+                if "=" in part:
+                    cname = part.split("=", 1)[0].strip()
+                    if cname and cname not in cookie_keys:
+                        cookie_keys.append(cname)
+            template[key] = "<FROM_CDP_COOKIE>"
+        elif _is_sensitive_header(key) or _is_credential_header(key) or _is_sensitive_contract_key(key):
+            template[key] = "<REDACTED>"
+        else:
+            template[key] = str(v or "")
+    return template, cookie_keys
+
+
+def _build_api_contract(
+    requests: list[dict[str, Any]],
+    *,
+    source: str = "network-capture",
+    base_url: str = "",
+) -> dict[str, Any]:
+    """把抓包请求列表规范化为可供脚手架与单测消费的 contract.json 结构。"""
+    grouped: dict[tuple[str, str, str], dict[str, Any]] = {}
+    all_cookie_keys: list[str] = []
+    merged_headers_template: dict[str, str] = {}
+    inferred_base_url = str(base_url or "").strip().rstrip("/")
+
+    for req in requests:
+        if not isinstance(req, dict):
+            continue
+        url_text = str(req.get("url") or "").strip()
+        if not url_text.startswith(("http://", "https://")):
+            continue
+        parsed = urllib.parse.urlparse(url_text)
+        ep_base = f"{parsed.scheme}://{parsed.netloc}" if parsed.netloc else inferred_base_url
+        if not inferred_base_url and ep_base:
+            inferred_base_url = ep_base
+        method = str(req.get("method") or "GET").upper()
+        ep_path = parsed.path or "/"
+
+        raw_headers = req.get("headers") if isinstance(req.get("headers"), dict) else {}
+        headers_tpl, ckeys = _sanitize_headers_template(raw_headers)
+        for ck in ckeys:
+            if ck not in all_cookie_keys:
+                all_cookie_keys.append(ck)
+        for hk, hv in headers_tpl.items():
+            merged_headers_template.setdefault(hk, hv)
+
+        raw_qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+        query_params: dict[str, Any] = {}
+        for qk, qvals in raw_qs.items():
+            sample_val = qvals[0] if qvals else ""
+            if _is_sensitive_contract_key(qk):
+                sample_val = "<REDACTED>"
+            query_params[qk] = {
+                "type": "string",
+                "sample": sample_val,
+                "required": True,
+            }
+
+        req_body_raw = _request_json_body(req)
+        if req_body_raw is None and req.get("postData") is not None:
+            req_body_raw = str(req.get("postData"))[:1000]
+        req_sample = _redact_contract_data(req_body_raw) if req_body_raw is not None else None
+        req_schema = _infer_json_schema(req_sample) if req_sample is not None else None
+
+        resp_body_raw = _extract_contract_response_body(req)
+        resp_sample = _redact_contract_data(resp_body_raw) if resp_body_raw is not None else None
+        resp_schema = _infer_json_schema(resp_sample) if resp_sample is not None else None
+
+        resp_headers = req.get("responseHeaders") if isinstance(req.get("responseHeaders"), dict) else {}
+        content_type = (
+            resp_headers.get("content-type")
+            or resp_headers.get("Content-Type")
+            or req.get("mimeType")
+            or raw_headers.get("content-type")
+            or raw_headers.get("Content-Type")
+            or ""
+        )
+
+        key = (ep_base, method, ep_path)
+        entry = {
+            "name": _operation_name_from_endpoint(method, ep_path),
+            "baseUrl": ep_base,
+            "method": method,
+            "path": ep_path,
+            "queryParams": query_params,
+            "headersTemplate": headers_tpl,
+            "requestSchema": req_schema,
+            "requestSample": req_sample,
+            "responseSchema": resp_schema,
+            "responseSample": resp_sample,
+            "status": req.get("status"),
+            "contentType": str(content_type),
+            "isWrite": method in {"POST", "PUT", "PATCH", "DELETE"},
+        }
+        prev = grouped.get(key)
+        if prev is None:
+            grouped[key] = entry
+        else:
+            prev["queryParams"].update(query_params)
+            if prev.get("requestSample") is None and req_sample is not None:
+                prev["requestSample"] = req_sample
+                prev["requestSchema"] = req_schema
+            if prev.get("responseSample") is None and resp_sample is not None:
+                prev["responseSample"] = resp_sample
+                prev["responseSchema"] = resp_schema
+            if not prev.get("status") and entry.get("status"):
+                prev["status"] = entry.get("status")
+
+    endpoints = list(grouped.values())
+    seen_names: dict[str, int] = {}
+    for ep in endpoints:
+        base_name = ep["name"]
+        count = seen_names.get(base_name, 0) + 1
+        seen_names[base_name] = count
+        if count > 1:
+            ep["name"] = f"{base_name}_{count}"
+
+    return {
+        "schemaVersion": "1.0",
+        "generatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "source": source,
+        "baseUrl": inferred_base_url,
+        "cookieKeys": all_cookie_keys,
+        "headersTemplate": merged_headers_template,
+        "endpointCount": len(endpoints),
+        "endpoints": endpoints,
+    }
+
+
+def _write_contract_file(
+    requests: list[dict[str, Any]],
+    out_path: str | Path,
+    *,
+    source: str = "network-capture",
+    base_url: str = "",
+) -> tuple[Path, dict[str, Any]]:
+    """生成并落盘结构化 contract.json 文件（权限 0600）。"""
+    contract = _build_api_contract(requests, source=source, base_url=base_url)
+    target_path = Path(out_path).expanduser()
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    target_path.write_text(json.dumps(contract, ensure_ascii=False, indent=2), encoding="utf-8")
+    try:
+        os.chmod(target_path, 0o600)
+    except OSError:
+        pass
+    return target_path, contract
+
+
 def _run_discover_api(args: list[str]) -> int:
     """SPA 接口发现：抓包 + reload/navigate + 等待 + 过滤 + 摘要。"""
     if not _daemon_is_running():
@@ -3352,6 +3731,14 @@ def _run_discover_api(args: list[str]) -> int:
             )
     print("\nNext:")
     print(f"  {sys.argv[0]} network-capture export --python-client")
+    contract_out = _cli_option_value(args, "--export-contract", "")
+    if contract_out:
+        cpath, contract = _write_contract_file(
+            filtered or requests,
+            contract_out,
+            source="discover-api",
+        )
+        print(f"Exported contract ({contract.get('endpointCount', 0)} endpoints): {cpath}")
     if export_client:
         import tempfile
 
@@ -3476,6 +3863,16 @@ def _run_capture_action(args: list[str]) -> int:
         "body_diff": _diff_body(filtered or requests),
         "body_fetch": stop.get("body_fetch") or {},
     }
+
+    contract_out = _cli_option_value(args, "--export-contract", "")
+    if contract_out:
+        cpath, contract = _write_contract_file(
+            filtered or requests,
+            contract_out,
+            source="capture-action",
+        )
+        result["contract_file"] = str(cpath)
+        result["contract_endpoint_count"] = contract.get("endpointCount", 0)
 
     if export_client or export_curl:
         import tempfile
@@ -4106,6 +4503,31 @@ def _run_capture_flow(args: list[str]) -> int:
                     for index in picked_indexes
                     if 1 <= index <= len(requests)
                 ]
+
+            contract_path = _cli_option_value(args, "--export-contract", "") or _cli_option_value(args, "--out", "")
+            if "--contract" in args or contract_path:
+                import tempfile
+                target_out = contract_path or str(Path(tempfile.gettempdir()) / "cdp_capture_flow_contract.json")
+                cpath, contract = _write_contract_file(
+                    export_requests,
+                    target_out,
+                    source="capture-flow",
+                )
+                result = {
+                    "ok": True,
+                    "session_id": session.get("session_id"),
+                    "format": "contract",
+                    "request_count": len(export_requests),
+                    "endpoint_count": contract.get("endpointCount", 0),
+                    "export_file": str(cpath),
+                    "contract": contract if output_json else None,
+                }
+                if output_json:
+                    _json_output(result, sys.argv)
+                else:
+                    print(json.dumps(contract, ensure_ascii=False, indent=2))
+                    print(f"\n# Saved to: {cpath}", file=sys.stderr)
+                return 0
 
             from page_manager import PageManager
             if "--python-client" in args:
@@ -5064,6 +5486,122 @@ def _print_instance_error(exc: CdpInstanceSelectionError) -> None:
     )
 
 
+def _runtime_instance_records() -> list[dict[str, Any]]:
+    """只读扫描已有 runtime 目录的 socket/pid 状态，不探测 Chrome。"""
+    if not DAEMON_BASE_DIR.is_dir():
+        return []
+    records: list[dict[str, Any]] = []
+    try:
+        children = sorted(DAEMON_BASE_DIR.iterdir(), key=lambda item: item.name)
+    except OSError:
+        return []
+    for item in children:
+        if not item.is_dir() or item.name in _NON_INSTANCE_DIRS:
+            continue
+        sock_path = item / _ipc_endpoint_filename()
+        pid_path = item / "cdp.pid"
+        if not sock_path.exists() and not pid_path.exists():
+            continue
+        pid: int | None = None
+        try:
+            pid = int(pid_path.read_text(encoding="utf-8").strip())
+        except Exception:
+            pid = None
+        pid_alive = bool(pid and _is_pid_alive(pid))
+        ping_ok = False
+        ping_instance_id = ""
+        if sock_path.exists():
+            try:
+                ping_payload: dict[str, Any] = {"action": "ping"}
+                if sys.platform == "win32":
+                    endpoint = json.loads(sock_path.read_text(encoding="utf-8"))
+                    if not isinstance(endpoint, dict) or endpoint.get("transport") != "tcp":
+                        raise RuntimeError("invalid Windows IPC endpoint file")
+                    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    sock.settimeout(1.5)
+                    sock.connect((str(endpoint.get("host") or "127.0.0.1"), int(endpoint["port"])))
+                    ping_payload["_ipc_token"] = str(endpoint.get("token") or "")
+                else:
+                    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    sock.settimeout(1.5)
+                    sock.connect(str(sock_path))
+                try:
+                    sock.sendall(json.dumps(ping_payload).encode("utf-8") + b"\n")
+                    raw = sock.recv(65536)
+                    if raw:
+                        pong = json.loads(raw.split(b"\n", 1)[0].decode())
+                        ping_ok = bool(pong.get("ok"))
+                        ping_instance_id = str(pong.get("instance_id") or "")
+                finally:
+                    sock.close()
+            except TimeoutError:
+                ping_ok = pid_alive
+            except Exception:
+                ping_ok = False
+        try:
+            real_socket = str(sock_path.resolve()) if sock_path.exists() else ""
+        except Exception:
+            real_socket = str(sock_path)
+        records.append({
+            "instance_id": item.name,
+            "ping_instance_id": ping_instance_id,
+            "is_symlink": sock_path.is_symlink(),
+            "real_socket": real_socket,
+            "socket_exists": sock_path.exists(),
+            "pid_exists": pid_path.exists(),
+            "pid": pid,
+            "pid_alive": pid_alive,
+            "healthy": bool(ping_ok or (sock_path.exists() and pid_alive)),
+            "socket_path": str(sock_path),
+            "pid_path": str(pid_path),
+        })
+    return records
+
+
+def _resolve_existing_daemon_instance() -> str:
+    """在未传 --instance 且默认路径未运行时，自动匹配唯一存活的 runtime daemon 实例（支持软链别名去重）。"""
+    if CURRENT_INSTANCE_ID:
+        return CURRENT_INSTANCE_ID
+    records = _runtime_instance_records()
+    live_raw = [rec for rec in records if rec.get("healthy")]
+    deduped: dict[tuple[Any, ...], dict[str, Any]] = {}
+    for rec in live_raw:
+        key = (
+            rec.get("real_socket") or rec.get("socket_path"),
+            rec.get("pid") or "",
+        )
+        prev = deduped.get(key)
+        if prev is None:
+            deduped[key] = rec
+        else:
+            prev_score = (0 if prev.get("is_symlink") else 2) + (1 if prev.get("ping_instance_id") == prev.get("instance_id") else 0)
+            curr_score = (0 if rec.get("is_symlink") else 2) + (1 if rec.get("ping_instance_id") == rec.get("instance_id") else 0)
+            if curr_score > prev_score:
+                deduped[key] = rec
+    live = list(deduped.values())
+    if len(live) == 1:
+        inst = str(live[0].get("ping_instance_id") or live[0]["instance_id"])
+        _configure_runtime_instance(inst)
+        return inst
+    if not live:
+        pids = _find_daemon_pids("")
+        if len(pids) == 1:
+            try:
+                out = subprocess.check_output(["ps", "-p", str(pids[0]), "-o", "command="], text=True)
+                toks = shlex.split(out.strip())
+                for idx, tok in enumerate(toks):
+                    if tok == "--instance" and idx + 1 < len(toks):
+                        _configure_runtime_instance(toks[idx + 1])
+                        return toks[idx + 1]
+                    if tok.startswith("--instance="):
+                        inst = tok.split("=", 1)[1]
+                        _configure_runtime_instance(inst)
+                        return inst
+            except Exception:
+                pass
+    return ""
+
+
 def _resolve_runtime_instance_or_exit() -> dict[str, Any]:
     """解析并切换到当前命令要使用的实例；失败时直接退出。"""
     try:
@@ -5207,6 +5745,19 @@ def main() -> int:
         _print_instance_candidates(instances, stream=sys.stdout)
         return 0
 
+    _DAEMON_CLIENT_CMDS = {
+        "stop", "stop-daemon", "status", "list-pages", "active-page", "target", "tab",
+        "cookies", "snapshot", "diff", "screenshot", "diagnose-page", "click", "click-text",
+        "find-text", "find-icon", "click-icon", "scan-tooltips", "editor-get", "editor-set",
+        "editor-type", "activate", "open", "close", "group", "fill", "select", "check",
+        "press", "hover", "scroll", "drag", "wait", "extract-metric", "get-text", "get-url",
+        "get-title", "network-capture", "network", "navigate", "reload", "auth", "eval-js",
+        "capture-headers", "scan-shortcuts", "local-storage", "discover-api", "capture-action",
+        "capture-flow", "capture-guide",
+    }
+    if cmd in _DAEMON_CLIENT_CMDS and not CURRENT_INSTANCE_ID and not _daemon_is_running():
+        _resolve_existing_daemon_instance()
+
     if cmd in {"stop", "stop-daemon", "status"} and not CURRENT_INSTANCE_ID:
         discovered = discover_cdp_instances()
         if len(discovered) > 1:
@@ -5217,6 +5768,26 @@ def main() -> int:
                 )
             )
             return 1
+
+    if cmd == "export-contract":
+        file_arg = _cli_option_value(sys.argv[2:], "--file", "")
+        out_arg = _cli_option_value(sys.argv[2:], "--out", "") or _cli_option_value(sys.argv[2:], "--export-contract", "")
+        prefer_filtered = "--filtered" in sys.argv
+        try:
+            requests_data = _load_capture_requests(prefer_filtered=prefer_filtered, file_path=file_arg)
+        except Exception as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        if out_arg:
+            cpath, contract = _write_contract_file(requests_data, out_arg, source="export-contract")
+            if "--json" in sys.argv:
+                _json_output({"ok": True, "export_file": str(cpath), "contract": contract}, sys.argv)
+            else:
+                print(f"Exported contract ({contract.get('endpointCount', 0)} endpoints) to: {cpath}")
+        else:
+            contract = _build_api_contract(requests_data, source="export-contract")
+            print(json.dumps(contract, ensure_ascii=False, indent=2))
+        return 0
 
     if cmd == "start":
         _resolve_runtime_instance_or_exit()
@@ -5251,6 +5822,11 @@ def main() -> int:
         if _daemon_is_running():
             try:
                 resp = _send_with_retry({"action": "ping"}, timeout=5, retries=2)
+                resp["health"] = {
+                    "socket_ok": Path(SOCKET_PATH).exists(),
+                    "pid_file_ok": bool(_read_pid()),
+                    "instance": CURRENT_INSTANCE_ID or resp.get("instance_id") or "default",
+                }
                 print(f"Running: {json.dumps(resp, ensure_ascii=False)}")
             except TimeoutError:
                 print(
@@ -5265,14 +5841,24 @@ def main() -> int:
                         ensure_ascii=False,
                     )
                 )
-        elif _find_daemon_pids(CURRENT_INSTANCE_ID):
-            print(
-                "Orphaned daemon process(es) without socket/pid file: "
-                + ",".join(str(pid) for pid in _find_daemon_pids(CURRENT_INSTANCE_ID))
-                + f". Run: {sys.argv[0]} restart"
-            )
         else:
-            print("Not running")
+            stale_pid = _read_pid()
+            if (Path(SOCKET_PATH).exists() or Path(PID_FILE).exists()) and not (stale_pid and _is_pid_alive(stale_pid)):
+                _cleanup()
+            orphan_pids = _find_daemon_pids(CURRENT_INSTANCE_ID)
+            if orphan_pids:
+                if "--repair" in sys.argv:
+                    _force_stop(timeout=8)
+                    print(f"Cleaned orphaned daemon process(es): {','.join(str(pid) for pid in orphan_pids)}")
+                    return 0
+                inst_hint = f" --instance {CURRENT_INSTANCE_ID}" if CURRENT_INSTANCE_ID else ""
+                print(
+                    "Orphaned daemon process(es) without socket/pid file: "
+                    + ",".join(str(pid) for pid in orphan_pids)
+                    + f". Run: {sys.argv[0]}{inst_hint} restart"
+                )
+            else:
+                print("Not running")
         return 0
 
     elif cmd == "test":
@@ -6644,6 +7230,18 @@ def main() -> int:
             except Exception as exc:
                 print(f"Error: {exc}", file=sys.stderr)
                 return 1
+            if "--contract" in sys.argv:
+                import tempfile
+                out_arg = _cli_option_value(sys.argv, "--out", "") or _cli_option_value(sys.argv, "--export-contract", "")
+                target_out = out_arg or str(Path(tempfile.gettempdir()) / "cdp_network_contract.json")
+                cpath, contract = _write_contract_file(requests, target_out, source="network-capture")
+                if "--json" in sys.argv:
+                    _json_output({"ok": True, "export_file": str(cpath), "contract": contract}, sys.argv)
+                else:
+                    print(json.dumps(contract, ensure_ascii=False, indent=2))
+                    print(f"\n# Saved to: {cpath}", file=sys.stderr)
+                return 0
+
             from page_manager import PageManager
             if "--python-client" in sys.argv:
                 # 完整可运行的 Python 客户端（带 cookie 获取 + 认证头）

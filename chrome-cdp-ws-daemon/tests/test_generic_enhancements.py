@@ -78,6 +78,32 @@ class CookieTests(unittest.TestCase):
         self.assertEqual("get_cookies_for_url", sent[0]["action"])
         self.assertEqual("https://example.com/path", sent[0]["url"])
 
+    def test_try_get_cookies_returns_empty_on_failure(self) -> None:
+        """下游 skill 可用 try_get_cookies 静默探测，不必复制 try/except。"""
+        with mock.patch.object(cdp_client, "get_cookies", side_effect=RuntimeError("daemon not running")):
+            self.assertEqual({}, cdp_client.try_get_cookies("https://example.com"))
+
+    def test_get_cookie_header_formats_domain_cookies(self) -> None:
+        """SDK 应能直接生成 requests/curl 可用的 Cookie 头值。"""
+        with mock.patch.object(cdp_client, "get_cookies", return_value={"A": "1", "B": "2"}):
+            self.assertEqual("A=1; B=2", cdp_client.get_cookie_header("https://example.com"))
+
+    def test_daemon_status_without_instance_does_not_discover_chrome(self) -> None:
+        """daemon_status() 无参只看 runtime socket，不应调用 instance list/Chrome 探测。"""
+        with mock.patch.object(cdp_client, "_discover_instances", side_effect=AssertionError("should not discover Chrome")), \
+                mock.patch.object(cdp_client, "_runtime_instance_ids", return_value=[]):
+            status = cdp_client.daemon_status()
+        self.assertEqual({"running": False, "instances": []}, status)
+
+    def test_daemon_status_reports_runtime_socket(self) -> None:
+        """daemon_status() 应能直接 ping 已有 runtime socket。"""
+        with mock.patch.object(cdp_client, "_runtime_instance_ids", return_value=["chrome-profile-9222"]), \
+                mock.patch.object(cdp_client.Path, "exists", return_value=True), \
+                mock.patch.object(cdp_client, "_send_to_socket_path", return_value={"ok": True, "status": "running"}):
+            status = cdp_client.daemon_status()
+        self.assertTrue(status["running"])
+        self.assertEqual("chrome-profile-9222", status["runtime_instance"])
+
     def test_daemon_get_cookies_for_url_defaults_to_browser_level_url(self) -> None:
         """daemon 默认应按 URL 查询 cookie，不应解析 active 页面。"""
 

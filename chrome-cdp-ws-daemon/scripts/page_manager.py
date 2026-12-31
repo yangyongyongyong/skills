@@ -802,7 +802,23 @@ class PageManager:
             raise RuntimeError("alias 仅支持字母、数字、点、下划线、中划线，长度 1-64")
         return alias
 
+    def _snapshot_pages_with_refresh(self, timeout_sec: float = 2.5) -> list[dict]:
+        """优先读取线程安全 pages_cache，仅在缓存为空时带短超时刷新 Target.getTargets。"""
+        pages = self._cdp.get_pages()
+        if pages:
+            return pages
+        refresh_fn = getattr(self._cdp, "refresh_pages_cache", None)
+        if callable(refresh_fn):
+            try:
+                refreshed = refresh_fn(timeout_sec=timeout_sec)
+                if isinstance(refreshed, list):
+                    return refreshed
+            except Exception:
+                pass
+        return self._cdp.get_pages()
+
     def _get_bound_target(self, alias: str) -> str:
+        """解析已绑定标签页别名；仅确认页面不存在时才清理失效别名。"""
         alias = self._validate_tab_alias(alias)
         self._load_tab_aliases()
         with self._tab_aliases_lock:
@@ -810,9 +826,21 @@ class PageManager:
         if not target_id:
             raise RuntimeError(f"tab alias 不存在: {alias}")
 
-        pages = self._cdp.get_pages()
+        pages = self._snapshot_pages_with_refresh(timeout_sec=2.5)
         if any(p.get("targetId") == target_id for p in pages):
             return target_id
+
+        refresh_fn = getattr(self._cdp, "refresh_pages_cache", None)
+        if callable(refresh_fn):
+            try:
+                pages = refresh_fn(timeout_sec=2.5) or pages
+                if any(p.get("targetId") == target_id for p in pages):
+                    return target_id
+            except Exception:
+                pass
+
+        if not pages:
+            raise RuntimeError(f"tab alias 暂不可校验: {alias}（页面缓存为空）")
 
         with self._tab_aliases_lock:
             self._tab_aliases.pop(alias, None)
@@ -820,6 +848,7 @@ class PageManager:
         raise RuntimeError(f"tab alias 已失效: {alias}，对应页面可能已关闭，请重新绑定")
 
     def _remove_aliases_for_target(self, target_id: str) -> list[str]:
+        """移除指定 targetId 对应的全部标签页别名。"""
         removed: list[str] = []
         with self._tab_aliases_lock:
             for name, tid in list(self._tab_aliases.items()):
@@ -831,6 +860,7 @@ class PageManager:
         return removed
 
     def bind_tab(self, name: str, target: str = "active") -> dict:
+        """为指定页面绑定标签页别名。"""
         alias = self._validate_tab_alias(name)
         target_id = self.resolve_target(target)
         with self._tab_aliases_lock:
@@ -840,23 +870,66 @@ class PageManager:
         return {"ok": True, "alias": alias, **info}
 
     def get_tab_binding(self, name: str) -> dict:
+        """查询单个标签页别名的实时元信息（优先走 pages_cache）。"""
         alias = self._validate_tab_alias(name)
         target_id = self._get_bound_target(alias)
         info = self._get_page_info(target_id)
         return {"ok": True, "alias": alias, **info}
 
     def list_tab_bindings(self) -> dict:
+        """批量列出有效标签页别名，直接读 pages_cache，禁止逐页同步 JS 评估阻塞守护进程。"""
         self._load_tab_aliases()
         with self._tab_aliases_lock:
-            items = list(self._tab_aliases.keys())
-        bindings = []
-        for alias in items:
-            try:
-                bindings.append(self.get_tab_binding(alias))
-            except Exception:
-                continue
+            alias_map = dict(self._tab_aliases)
+        if not alias_map:
+            return {"ok": True, "bindings": [], "count": 0, "source": "pages_cache"}
+
+        pages = self._snapshot_pages_with_refresh(timeout_sec=2.5)
+        pages_by_id = {
+            str(p.get("targetId")): p
+            for p in pages
+            if isinstance(p, dict) and p.get("targetId")
+        }
+
+        # 若存在缓存未命中的别名，最多合并做一次短超时 Target.getTargets 刷新
+        missing_any = any(tid not in pages_by_id for tid in alias_map.values())
+        if missing_any:
+            refresh_fn = getattr(self._cdp, "refresh_pages_cache", None)
+            if callable(refresh_fn):
+                try:
+                    refreshed = refresh_fn(timeout_sec=2.5)
+                    if isinstance(refreshed, list) and refreshed:
+                        pages_by_id = {
+                            str(p.get("targetId")): p
+                            for p in refreshed
+                            if isinstance(p, dict) and p.get("targetId")
+                        }
+                except Exception:
+                    pass
+
+        bindings: list[dict[str, Any]] = []
+        stale_aliases: list[str] = []
+        for alias, tid in alias_map.items():
+            page = pages_by_id.get(tid)
+            if page is not None:
+                bindings.append({
+                    "ok": True,
+                    "alias": alias,
+                    "targetId": tid,
+                    "title": str(page.get("title", "") or ""),
+                    "url": str(page.get("url", "") or ""),
+                })
+            elif pages_by_id:
+                stale_aliases.append(alias)
+
+        if stale_aliases:
+            with self._tab_aliases_lock:
+                for alias in stale_aliases:
+                    self._tab_aliases.pop(alias, None)
+            self._save_tab_aliases()
+
         bindings.sort(key=lambda item: item.get("alias", ""))
-        return {"ok": True, "bindings": bindings, "count": len(bindings)}
+        return {"ok": True, "bindings": bindings, "count": len(bindings), "source": "pages_cache"}
 
     def remove_tab_binding(self, name: str) -> dict:
         alias = self._validate_tab_alias(name)
@@ -1198,14 +1271,31 @@ class PageManager:
             return None
 
     def detect_active_page(self) -> dict:
-        """通过实时焦点探测识别当前活动页；不依赖历史缓存。"""
-        try:
-            with self._cdp._lock:
-                self._cdp._rebuild_pages_cache_locked()
-        except Exception:
-            pass
+        """通过实时焦点探测识别当前活动页；优先探测最近激活标签页避免逐页阻塞。"""
+        refresh_fn = getattr(self._cdp, "refresh_pages_cache", None)
+        if callable(refresh_fn):
+            try:
+                refresh_fn(timeout_sec=2.5)
+            except Exception:
+                pass
+        else:
+            try:
+                with self._cdp._lock:
+                    self._cdp._rebuild_pages_cache_locked()
+            except Exception:
+                pass
 
-        pages = self._cdp.get_pages()
+        pages = list(self._cdp.get_pages())
+        last_tid = ""
+        get_last = getattr(self._cdp, "get_last_activated_target", None)
+        if callable(get_last):
+            try:
+                last_tid = str(get_last() or "")
+            except Exception:
+                last_tid = ""
+        if last_tid:
+            pages.sort(key=lambda p: 0 if p.get("targetId") == last_tid else 1)
+
         live_pages: list[dict] = []
         visible_pages: list[dict] = []
         for page in pages:
@@ -2958,17 +3048,48 @@ class PageManager:
                     pass
         return resolved
 
-    def _get_page_info(self, target_id: str) -> dict:
-        """获取 page 的 title + url（容错）。"""
+    def _get_page_info(self, target_id: str, *, allow_eval: bool = False) -> dict:
+        """优先从线程安全 pages_cache 获取 page 的 title 与 url，避免逐页阻塞 eval。"""
+        pages = self._cdp.get_pages()
+        matched = next((p for p in pages if p.get("targetId") == target_id), None)
+        if matched is None:
+            refresh_fn = getattr(self._cdp, "refresh_pages_cache", None)
+            if callable(refresh_fn):
+                try:
+                    pages = refresh_fn(timeout_sec=2.5) or pages
+                    matched = next((p for p in pages if p.get("targetId") == target_id), None)
+                except Exception:
+                    matched = None
+        if matched is not None:
+            return {
+                "targetId": target_id,
+                "title": str(matched.get("title", "") or ""),
+                "url": str(matched.get("url", "") or ""),
+            }
+        if not allow_eval:
+            return {"targetId": target_id, "title": "", "url": ""}
         try:
-            title = self._evaluate(target_id, "document.title") or ""
+            result = self._page_call_with_timeout(
+                target_id,
+                "Runtime.evaluate",
+                {
+                    "expression": "JSON.stringify({title: document.title || '', url: location.href || ''})",
+                    "returnByValue": True,
+                    "awaitPromise": False,
+                },
+                timeout_sec=1.5,
+            )
+            raw = result.get("result", {}).get("value", "")
+            data = json.loads(raw) if isinstance(raw, str) else raw
+            if isinstance(data, dict):
+                return {
+                    "targetId": target_id,
+                    "title": str(data.get("title", "") or ""),
+                    "url": str(data.get("url", "") or ""),
+                }
         except Exception:
-            title = ""
-        try:
-            url = self._evaluate(target_id, "location.href") or ""
-        except Exception:
-            url = ""
-        return {"targetId": target_id, "title": title, "url": url}
+            pass
+        return {"targetId": target_id, "title": "", "url": ""}
 
     def _find_chrome_group_id_by_name(self, name: str) -> int | None:
         """按组名查找已有 Chrome 原生标签组，供 daemon 重启后复用。"""

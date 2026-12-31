@@ -9,7 +9,7 @@ import sys
 import time
 
 PYTHON = "/Users/luca/miniforge3/envs/py311/bin/python"
-DAEMON = "/Users/luca/.cursor/skills/chrome-cdp-ws-daemon/scripts/daemon.py"
+DAEMON = "/Users/luca/.cc-switch/skills/chrome-cdp-ws-daemon/scripts/daemon.py"
 TARGET = "E66A19B5"  # Flink ueaz tab
 FLINK_BASE = "/dws-iot-live-device-stat-new"
 

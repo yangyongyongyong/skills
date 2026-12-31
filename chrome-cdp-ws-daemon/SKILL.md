@@ -1,14 +1,28 @@
 ---
 name: chrome-cdp-ws-daemon
-description: Chrome CDP WebSocket 守护进程；仅在用户明确需要 CDP 连接、cookie 或浏览器操作时使用，不应在会话启动或 skill 加载时自动连接 Chrome。
+description: Chrome CDP WebSocket 守护进程；负责 Python SDK 按域取 Cookie、原始 CDP 调用与 SPA 抓包逆向导出。通用浏览器页面 UI 交互（snapshot/点击/填表/iframe穿透/截图）优先使用 agent-browser（--cdp 9222 或 --auto-connect 复用已打开 Chrome），本 skill 的页面交互仅作未安装 agent-browser 或专项编辑器兜底。仅在明确需要 CDP、cookie 或浏览器操作时使用，不在加载时自动连接 Chrome。
 ---
+
+## 分工与 Chrome CDP 两种模式（重要）
+
+- **页面交互优先 `agent-browser`（开箱即用约定）**：
+  - 若环境已安装 `agent-browser`（推荐 `0.45.0+`），所有通用**页面 UI 交互**（`snapshot`、点击、填表、下拉、跨域 `iframe` 穿透、截图、`eval`、Tab 切换）**优先使用 `agent-browser` 连接已打开的 Chrome**（不新开独立无头浏览器），速度显著更快且原生自动内联跨域 `iframe`：
+    - 命令行 `--remote-debugging-port=9222` 启动的 Chrome：`agent-browser --cdp 9222 <cmd>`
+    - 页面勾选 `chrome://inspect/#remote-debugging` 开启的 Chrome（多走 IPv6 `[::1]`）：`agent-browser --auto-connect <cmd>` 或 `agent-browser --cdp "[::1]:9222" <cmd>`
+  - 仅在未安装 `agent-browser`、或需要本 skill 专属的 Ace/Monaco 编辑器与 AntD 搜索下拉封装时，才使用本 skill 的页面交互 CLI。
+- **本 skill 核心保留职责**：
+  1. **Python SDK 静默鉴权与原始 CDP**：供业务脚本 `import cdp_client` 调用按域过滤的 `get_cookies(url)`（防止全量 Cookie 过大触发 nginx 400）与 `cdp_call`。
+  2. **SPA 抓包逆向与客户端导出**：`discover-api`、`capture-flow`、`capture-guide`、`network-capture summary/diff-body/infer-crud` 与 `--python-client` 导出。
+- **Chrome CDP 两种连接模式**（见 `README.md` 与 `scripts/daemon.py`）：
+  1. **页面勾选开启（`devtools_active_port` / `scheme1_devtools_active_port`）**：在 `chrome://inspect/#remote-debugging` 勾选开启，读取 `DevToolsActivePort`，多数绑定在 **IPv6 `[::1]:9222`**（`AUTO_HOSTS` 内置 `[::1]` 兜底），新建连接可能触发 Chrome 授权确认弹窗；按 `CDP_DAEMON_AUTO_CLICK_AUTH` 在后台通过 System Events 巡检并 `AXPress` 点击授权 sheet，**绝不置顶 Chrome（不抢 macOS 焦点）**。
+  2. **命令行端口启动（`remote_debugging_port` / `scheme2_remote_debugging_port` / `port`）**：以 `--remote-debugging-port=9222` 启动 Chrome，无授权弹窗；建连/重连**零 AppleScript 干扰**（不启动 `osascript` watcher），`get_cookies` 等后台静默操作全程不改变 Chrome 窗口层级。
 
 # 使用场景
 
 > Windows 适配与日常用法见 [`WINDOWS-NOTES.md`](WINDOWS-NOTES.md)：本地 IPC 使用带随机 token 的 `127.0.0.1` TCP 端点（`cdp.ipc.json`），不再依赖 `AF_UNIX`。
 
-- 任何 skill 需要通过 Chrome CDP 获取 cookie、操作浏览器页面时，都应该依赖本 skill。
-- 避免每个 skill 各自建立 CDP 连接导致用户频繁授权弹窗。
+- 任何 Python skill 需要通过 Chrome CDP 获取按域过滤的 cookie、读取 storage、调用 `cdp_call` 或抓包逆向 SPA 接口时，应依赖本 skill，避免各自建立 CDP 连接导致重复授权弹窗。
+- 纯页面 UI 交互（点击/填表/`snapshot`/`iframe`/截图）优先使用 `agent-browser --cdp 9222`（或 `--auto-connect`）；未安装 `agent-browser` 或需专项编辑器/AntD 适配时可由本 skill 兜底。
 
 # 触发条件
 
@@ -31,7 +45,7 @@ description: Chrome CDP WebSocket 守护进程；仅在用户明确需要 CDP �
 - 所有 skill 通过 Unix Socket 向 daemon 请求 CDP 服务
 - 线程安全：多 skill 并发请求互不干扰（RLock + 独立线程）
 - 心跳只检测已有连接是否断开，不主动重连 Chrome，避免空闲会话触发授权弹窗
-- 首次启动弹一次授权框，后续完全静默
+- 后台静默连接不置顶 Chrome（无 `set frontmost to true`）；仅显式 `activate` / `group_activate` / 默认 `open` 会切换目标标签页焦点
 
 # SPA 接口发现（标准流程）
 
@@ -39,7 +53,7 @@ description: Chrome CDP WebSocket 守护进程；仅在用户明确需要 CDP �
 
 ```bash
 DAEMON=/Users/luca/miniforge3/envs/py311/bin/python
-SCRIPT=/Users/luca/.cursor/skills/chrome-cdp-ws-daemon/scripts/daemon.py
+SCRIPT=/Users/luca/.cc-switch/skills/chrome-cdp-ws-daemon/scripts/daemon.py
 
 # 方式 A：一条龙快路径（推荐）
 $DAEMON $SCRIPT discover-api \
@@ -84,7 +98,7 @@ $DAEMON $SCRIPT network-capture export --python-client
 
 # 下游 skill 鉴权（cookie 优先）
 
-业务 CLI（如 `tuya-bigdata`）应 **import `cdp_client.get_cookies(url)`**，不要用 subprocess 读 `local-storage`，除非确认 token 只在 storage 中。
+业务 CLI（如 `tuya-bigdata`）应 **import `cdp_client.get_cookies(url)`**，不要用 subprocess 读 `local-storage`，除非确认 token 只在 storage 中。若登录态只是可选增强、失败应静默降级，用 `try_get_cookies(url)` 或 `try_get_cookie_header(url)`，不要在下游 skill 里复制 try/except 样板。
 
 ```bash
 # 按域名导出 cookie（给 Python requests）
@@ -112,9 +126,11 @@ $DAEMON $SCRIPT auth token "https://example.com/api-token-auth/" \
 
 `network fetch` 受 CORS 限制；逆向完成后请用 **cookies + requests** 调 API。
 
-SDK 中优先使用 `cdp_client.get_cookies()`、`get_storage()`、`get_auth_material()`、`request_auth_token()`，避免业务 skill 复制 subprocess 调用和 token 换取样板。
+SDK 中优先使用 `cdp_client.get_cookies()`、`try_get_cookies()`、`get_cookie_header()`、`try_get_cookie_header()`、`get_storage()`、`get_auth_material()`、`request_auth_token()`，避免业务 skill 复制 subprocess 调用、Cookie 拼接和 token 换取样板。
 
-# 高级交互（推荐用法）
+# 高级交互（兜底用法；通用 UI 交互优先 `agent-browser`）
+
+> **优先使用 `agent-browser`**：若已安装 `agent-browser`，请先执行 `agent-browser --cdp 9222 snapshot -i`（勾选开启模式用 `--auto-connect` 或 `--cdp "[::1]:9222"`）完成 `snapshot` / 点击 / 填表 / 跨域 `iframe` / 截图；仅在未安装 `agent-browser` 或需本 skill 的 Ace/Monaco 编辑器、AntD searchable 下拉专项适配时回退下面 CLI。
 
 遵循 **先 snapshot → 再交互 → 再 snapshot** 的模式：
 
@@ -122,7 +138,7 @@ SDK 中优先使用 `cdp_client.get_cookies()`、`get_storage()`、`get_auth_mat
 
 ```bash
 DAEMON=/Users/luca/miniforge3/envs/py311/bin/python
-SCRIPT=/Users/luca/.cursor/skills/chrome-cdp-ws-daemon/scripts/daemon.py
+SCRIPT=/Users/luca/.cc-switch/skills/chrome-cdp-ws-daemon/scripts/daemon.py
 
 # 1. 获取页面可交互元素快照
 $DAEMON $SCRIPT snapshot -i
@@ -466,7 +482,7 @@ $DAEMON $SCRIPT scroll down                            # 滚动主内容（视�
 
 ```python
 import sys
-sys.path.insert(0, "/Users/luca/.cursor/skills/chrome-cdp-ws-daemon/scripts")
+sys.path.insert(0, "/Users/luca/.cc-switch/skills/chrome-cdp-ws-daemon/scripts")
 from cdp_actions import (
     snapshot, click, fill, select, check, press, hover,
     scroll, drag, wait_for, get_text, get_url, get_title,
@@ -620,7 +636,7 @@ CDP_DAEMON_CONFIRM_ACTIONS=click CDP_DAEMON_CONFIRM_INTERACTIVE=1 $DAEMON $SCRIP
 
 ```python
 import sys
-sys.path.insert(0, "/Users/luca/.cursor/skills/chrome-cdp-ws-daemon/scripts")
+sys.path.insert(0, "/Users/luca/.cc-switch/skills/chrome-cdp-ws-daemon/scripts")
 from cdp_client import get_cookies, cdp_call
 from cdp_actions import list_pages, get_active_page
 
@@ -647,7 +663,7 @@ targets = cdp_call("Target.getTargets", auto_start=True)
 
 ```bash
 # 显式启动 daemon
-/Users/luca/miniforge3/envs/py311/bin/python /Users/luca/.cursor/skills/chrome-cdp-ws-daemon/scripts/daemon.py start
+/Users/luca/miniforge3/envs/py311/bin/python /Users/luca/.cc-switch/skills/chrome-cdp-ws-daemon/scripts/daemon.py start
 
 # 测试连接
 ... daemon.py test
@@ -702,3 +718,25 @@ targets = cdp_call("Target.getTargets", auto_start=True)
 - `~/.chrome-cdp-daemon/<instance>/cdp.sock`（POSIX）/ `cdp.ipc.json`（Windows）— 本地 IPC 端点
 - `~/.chrome-cdp-daemon/<instance>/cdp.pid` — daemon PID 文件
 - `~/.chrome-cdp-daemon/<instance>/cdp.log` — daemon 运行日志
+
+
+# 短时 0600 Cookie 缓存与 TLS 1.2 辅助
+
+- `cdp_client.get_cookies(url, auto_start=False, use_cache=True, cache_ttl=None)`：
+  - 默认启用 60 秒内存 + `~/.chrome-cdp-daemon/cookie-cache/`（目录 `0700`、文件 `0600`）短时缓存；
+  - 显式禁用：`use_cache=False`、环境变量 `CDP_COOKIE_CACHE_DISABLE=1` 或 `cache_ttl=0`；可用 `clear_cookie_cache()` 手动失效；
+  - 缓存及日志严格不输出、不回显 Cookie 原文。
+- TLS 1.2+ 辅助：`create_tls12_ssl_context()`、`Tls12HttpAdapter`、`create_http_session()` 强制最低 `TLSv1_2`，兼容公司内网网关避免 `SSLEOFError`。
+- 守护进程健康与防呆：`CdpConnection.metrics()` 无锁读取避免被慢 CDP 请求饿死，`tab list` 优先读取 `pages_cache`，`status`/`stop`/`cookies` 未指定 `--instance` 时自动识别唯一健康 runtime 实例，避免误报 `Orphaned daemon process`。
+
+# 结构化契约导出（`contract.json`）
+
+以下入口均支持导出脱敏且可直接喂给脚手架生成器（如 `tuya-cli-scaffold`）的 `contract.json`：
+
+```bash
+$DAEMON $SCRIPT discover-api --url "https://..." --fast --export-contract /tmp/contract.json
+$DAEMON $SCRIPT capture-action --do "click @e1" --export-contract /tmp/contract.json --json
+$DAEMON $SCRIPT capture-flow export --session <id> --contract --out /tmp/contract.json
+$DAEMON $SCRIPT network-capture export --contract --out /tmp/contract.json
+$DAEMON $SCRIPT export-contract --file /tmp/cdp_network_capture.json --out /tmp/contract.json --json
+```

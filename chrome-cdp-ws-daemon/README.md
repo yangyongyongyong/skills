@@ -8,7 +8,8 @@
 - 只有用户明确要求 CDP 连接、cookie 读取、浏览器操作，或显式执行 `daemon.py test/start` 时，才允许连接 Chrome。
 - 通用鉴权能力只汇总 cookie、storage 和抓包 header，不内置业务域名、token 接口或 header 名。
 - `connection_session_id` 用于判断是否复用同一条 CDP WebSocket 连接：同一连接不变，重连后变化。
-- `cdp_mode` 用于区分连接来源：`scheme1_devtools_active_port` 表示 `chrome://inspect/#remote-debugging` / `DevToolsActivePort`，`scheme2_remote_debugging_port` 表示 `--remote-debugging-port`。
+- `cdp_mode` 用于区分连接来源：`devtools_active_port` / `scheme1_devtools_active_port` 表示 `chrome://inspect/#remote-debugging` / `DevToolsActivePort`，`remote_debugging_port` / `scheme2_remote_debugging_port` / `port` 表示固定调试端口（如 `--remote-debugging-port=9222`）。
+- 后台静默与不置顶约束：固定调试端口模式建连/重连不启动 AppleScript watcher；非固定端口模式启动的授权 watcher 仅通过 System Events 在后台检查 `sheets of winObj` 并 `AXPress`，禁止使用 `set frontmost to true` 抢占 macOS 焦点。
 
 ## 用例 1：加载/导入不自动启动 daemon
 
@@ -137,7 +138,9 @@ python3 /Users/luca/.cursor/skills/chrome-cdp-ws-daemon/scripts/daemon.py auth-c
 
 - 没有弹窗时返回 `not_found`。
 - 成功点击且弹窗消失时返回 `pressed_and_gone ...`。
+- 执行过程中 Chrome 不得被强行置顶（不抢占当前前台应用焦点）。
 - 若返回 `pressed_but_still_present ...` 或 `found_remote_debug_sheet_without_buttons`，说明 Chrome sheet 可能已进入异常/僵尸状态，应停止 daemon/watcher，并由用户手动关闭或重启 Chrome。
+- 对应自动化单测：`tests/test_no_focus_stealing.py`。
 
 ## 用例 7：旧 daemon 残留排查
 
@@ -152,7 +155,7 @@ lsof -nP -iTCP:9222 2>/dev/null || true
 
 - 除当前预期的 `chrome-cdp-ws-daemon ... __run_daemon__` 外，不应有其他 CDP daemon。
 - 不应有长期残留的 `osascript -e` watcher。
-- 如果存在 `/Users/luca/.cursor/skills/tuya-bigdata/scripts/cdp_daemon.py start` 等旧进程，应先停止，否则会独立触发 Chrome 授权弹窗。
+- 如果存在 `/Users/luca/.cc-switch/skills/tuya-bigdata/scripts/cdp_daemon.py start` 等旧进程，应先停止，否则会独立触发 Chrome 授权弹窗。
 
 ## 用例 8：活动页识别
 
@@ -405,7 +408,7 @@ $PY "$SCRIPT" close tab:auto-group-2
 
 ```bash
 PY=/Users/luca/miniforge3/envs/py311/bin/python
-SCRIPT=/Users/luca/.cursor/skills/chrome-cdp-ws-daemon/scripts/daemon.py
+SCRIPT=/Users/luca/.cc-switch/skills/chrome-cdp-ws-daemon/scripts/daemon.py
 
 # 1. agent 创建会话，把 next_prompt 转述给用户
 $PY "$SCRIPT" capture-guide start \
@@ -441,7 +444,7 @@ $PY "$SCRIPT" capture-guide export --session <session_id> --final-write-only --p
 
 ```bash
 PY=/Users/luca/miniforge3/envs/py311/bin/python
-SCRIPT=/Users/luca/.cursor/skills/chrome-cdp-ws-daemon/scripts/daemon.py
+SCRIPT=/Users/luca/.cc-switch/skills/chrome-cdp-ws-daemon/scripts/daemon.py
 
 # 1. agent 开始整段抓包
 $PY "$SCRIPT" capture-flow start \
@@ -468,3 +471,27 @@ $PY "$SCRIPT" capture-flow export --session <session_id> --candidate-group 1 --p
 - 当整段流程没有新增请求时，返回 `clear_no_network`，明确告诉 agent 这大概率是纯前端行为。
 - 当候选链路混杂时，返回 `clarity_status=unclear`，并产出 `recommended_phases`，由 agent 再创建 `capture-guide` 会话进行分阶段抓包。
 - `capture-flow` 最终仍会落 `/tmp/cdp_network_capture.json` 与 `/tmp/cdp_network_capture_filtered.json`，并且 `status/analyze/export` 在 daemon 不在线时也能读取已完成会话。
+
+
+## 用例 17：tab_list 非阻塞、0600 Cookie 缓存与 contract.json 导出
+
+```bash
+PY=/Users/luca/miniforge3/envs/py311/bin/python
+SCRIPT=/Users/luca/.cc-switch/skills/chrome-cdp-ws-daemon/scripts/daemon.py
+
+# 1. 多标签页下 tab list / status 无阻塞且无需手工重复传 --instance
+$PY "$SCRIPT" status
+$PY "$SCRIPT" tab list
+
+# 2. 导出结构化 contract.json（供 CLI 脚手架生成代码与单测 Fixture）
+$PY "$SCRIPT" export-contract --out /tmp/contract.json --json
+$PY "$SCRIPT" network-capture export --contract --out /tmp/contract.json
+$PY "$SCRIPT" discover-api --url "https://example.com" --fast --export-contract /tmp/contract.json
+```
+
+期望：
+
+- `tab list` 直接从线程安全 `pages_cache` 读取元信息，不再逐页同步阻塞 `Runtime.evaluate`，主 WS 忙碌时 `ping`/`status` 仍毫秒级响应。
+- `daemon.py status` 在未传 `--instance` 时自动匹配唯一健康 runtime 实例，不会误报 `Orphaned daemon process`；真正孤儿进程可用 `status --repair` 或 `restart` 回收。
+- `cdp_client.get_cookies(url)` 默认启用内存 + `0600` 本地短时凭证缓存（默认 TTL 60s），支持 `use_cache=False` / `CDP_COOKIE_CACHE_DISABLE=1` 禁用；同时提供 `create_tls12_ssl_context` / `Tls12HttpAdapter` / `create_http_session` 兼容内网 TLS 1.2+。
+- `contract.json` 输出规范化 `baseUrl`、`endpoints`（含 `method`、`path`、`queryParams`、脱敏 `headersTemplate`、`requestSchema`、`requestSample`、`responseSchema`、`responseSample`），敏感字段全部脱敏。

@@ -27,7 +27,7 @@ PLUGIN_ID      = "tuya-tuyalogging-datasource"
 ORG_ID         = "1"
 DEVICE_ID      = "196cc9d1001d6c246a27bb0a8e4c8616"  # 固定设备 ID，Grafana 用来追踪 device
 
-DAEMON_SCRIPT  = "/Users/luca/.cursor/skills/chrome-cdp-ws-daemon/scripts/daemon.py"
+DAEMON_SCRIPT  = "/Users/luca/.cc-switch/skills/chrome-cdp-ws-daemon/scripts/daemon.py"
 PYTHON         = sys.executable
 
 # ── 获取 Cookie ──────────────────────────────────────────────────────────────

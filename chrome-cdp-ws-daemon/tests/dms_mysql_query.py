@@ -19,7 +19,7 @@ BASE_URL      = "https://starrocks-dms-cn.tuya-inc.com:7799"
 DEFAULT_CLUSTER = "starrocks-k8s-prod"
 DEFAULT_DB    = "tuya_algorithm"
 DEFAULT_SQL   = "SELECT `dt`,`site`,`tab_from`,`position`,`materials_id`,`activity_id`,`app_id`,`event_tag`,`num` FROM `banner_agg` WHERE 1=1;"
-DAEMON_SCRIPT = "/Users/luca/.cursor/skills/chrome-cdp-ws-daemon/scripts/daemon.py"
+DAEMON_SCRIPT = "/Users/luca/.cc-switch/skills/chrome-cdp-ws-daemon/scripts/daemon.py"
 PYTHON        = sys.executable
 
 # ── 获取认证 token ────────────────────────────────────────────────────────────
